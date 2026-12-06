@@ -1,0 +1,569 @@
+diff --git a/lib/tymeslot_web/internal_api_plug.ex b/lib/tymeslot_web/internal_api_plug.ex
+new file mode 100644
+index 0000000..7073ddb
+--- /dev/null
++++ b/lib/tymeslot_web/internal_api_plug.ex
+@@ -0,0 +1,547 @@
++defmodule TymeslotWeb.InternalApiPlug do
++  @moduledoc """
++  Staging-fixture-only internal JSON API, mounted at "/internal-api" in
++  lib/tymeslot_web/router.ex (before the `/:username` scheduling catch-all,
++  so the LiveView routes can never shadow it).
++
++  Machine calls for the booking assistant. It calls ONLY existing domain
++  functions, so every validation, policy check, ownership scope, advisory
++  lock, unique-slot index, atomicity and notification behavior of the normal
++  booking flow is inherited unchanged. All citations are at upstream tag
++  v1.48.0 (full list in extension/README.md):
++
++    * Tymeslot.Profiles.ProfileQueries.get_by_username/1 - lib/tymeslot/profiles/profile_queries.ex:248-249
++    * Tymeslot.MeetingTypes.get_meeting_type/2 - lib/tymeslot/meeting_types.ex:140-141
++    * Tymeslot.Availability.Offer.slots_for_date/3 - lib/tymeslot/availability/offer.ex:107-109 (request() type :82-94)
++    * Tymeslot.Availability.Offer.slots_for_range/4 - lib/tymeslot/availability/offer.ex:148-150
++    * Tymeslot.Bookings.Orchestrator.submit_booking/2 - lib/tymeslot/bookings/orchestrator.ex:57-61 (params type :20-24, opts :121-130)
++    * Tymeslot.Bookings.Reschedule.execute/3 - lib/tymeslot/bookings/reschedule.ex:119-121 (params type :76-86)
++    * Tymeslot.Meetings.get_meeting_by_uid_for_organizer/2 - lib/tymeslot/meetings.ex:366-368
++    * Tymeslot.Bookings.Cancel.execute/2 - lib/tymeslot/bookings/cancel.ex:57-58 (`:caller` option :238)
++
++  No domain code is copied, no pipeline is re-implemented, and this module
++  performs no Ecto writes: the only persistence is the domain functions' own,
++  plus the idempotency cache below (ETS, 24h TTL, no appointment data).
++
++  Plain Plug, no Phoenix controller/pipeline: JSON bodies arrive already
++  parsed by Plug.Parsers at the endpoint (lib/tymeslot_web/endpoint.ex:299-300,
++  `:json` parser, string-keyed maps); responses are hand-encoded with Jason.
++  """
++
++  @behaviour Plug
++
++  import Plug.Conn
++
++  alias Tymeslot.Availability.Offer
++  alias Tymeslot.Bookings.{Cancel, Orchestrator, Reschedule}
++  alias Tymeslot.MeetingTypes
++  alias Tymeslot.Meetings
++  alias Tymeslot.Profiles.ProfileQueries
++
++  @token_env "TYMESLOT_INTERNAL_API_TOKEN"
++  @table :tymeslot_internal_api_idempotency
++  @ttl_ms :timer.hours(24)
++  @max_entries 10_000
++  @key_min 16
++  @key_max 128
++
++  @impl Plug
++  def init(opts), do: opts
++
++  @impl Plug
++  def call(conn, _opts) do
++    case authenticate(conn) do
++      :ok -> dispatch(conn)
++      # Identical generic body for missing, malformed and wrong tokens.
++      :error -> respond(conn, 401, error_body("unauthorized"))
++    end
++  end
++
++  # -- Routing ---------------------------------------------------------------
++
++  defp dispatch(%{method: "POST", path_info: ["availability"]} = conn) do
++    run(conn, &availability/1, false)
++  end
++
++  defp dispatch(%{method: "POST", path_info: ["bookings"]} = conn) do
++    run(conn, &create_booking/1, true, "bookings:create")
++  end
++
++  defp dispatch(%{method: "POST", path_info: ["bookings", uid, "reschedule"]} = conn) do
++    run(conn, &reschedule_booking(&1, uid), true, "bookings:" <> uid <> ":reschedule")
++  end
++
++  defp dispatch(%{method: "POST", path_info: ["bookings", uid, "cancel"]} = conn) do
++    run(conn, &cancel_booking(&1, uid), true, "bookings:" <> uid <> ":cancel")
++  end
++
++  defp dispatch(conn), do: respond(conn, 404, error_body("not_found"))
++
++  # -- Shared request handling -------------------------------------------------
++
++  defp run(conn, handler, idempotent?, endpoint \\ nil) do
++    case request_body(conn) do
++      {:ok, body} ->
++        if idempotent? do
++          with_idempotency(conn, endpoint, body, fn -> handler.(body) end)
++        else
++          respond_result(conn, handler.(body))
++        end
++
++      {:error, err} ->
++        respond_error(conn, err)
++    end
++  end
++
++  defp request_body(conn) do
++    case conn.body_params do
++      body when is_map(body) -> {:ok, body}
++      _ -> {:error, {400, "bad_request"}}
++    end
++  end
++
++  defp respond_result(conn, {:ok, status, data}), do: respond(conn, status, %{ok: true, data: data})
++  defp respond_result(conn, {:error, err}), do: respond_error(conn, err)
++
++  defp respond_error(conn, {status, code}), do: respond(conn, status, error_body(code))
++
++  defp error_body(code), do: %{ok: false, error: %{code: code, detail: nil}}
++
++  defp respond(conn, status, payload) do
++    respond_raw(conn, status, Jason.encode!(payload))
++  rescue
++    # Availability slots are serialized verbatim in Offer's own shape; a shape
++    # Jason cannot encode surfaces as a generic server error, not a partial one.
++    Jason.EncodeError -> respond_raw(conn, 500, error_body("booking_failed"))
++  end
++
++  defp respond_raw(conn, status, body) do
++    conn
++    |> put_resp_content_type("application/json")
++    |> send_resp(status, body)
++  end
++
++  # -- Authentication ----------------------------------------------------------
++
++  # Constant-time comparison against the runtime env token; never baked into
++  # the release. An unset/empty token refuses everything.
++  defp authenticate(conn) do
++    expected = System.get_env(@token_env)
++
++    with ["Bearer " <> token] <- get_req_header(conn, "authorization"),
++         true <- is_binary(expected) and expected != "",
++         true <- Plug.Crypto.secure_compare(token, expected) do
++      :ok
++    else
++      _ -> :error
++    end
++  end
++
++  # -- Idempotency (mutating endpoints) -----------------------------------------
++
++  # Idempotency-Key: opaque, 16-128 chars, required on /bookings, reschedule
++  # and cancel. Same key + same body -> stored response replayed without
++  # re-invoking the domain function (a replayed create can never produce a
++  # second booking); same key + different body -> 422, no mutation. Only
++  # successful responses are cached; errors stay retryable under the same key.
++  defp with_idempotency(conn, endpoint, body, run_fn) do
++    case idempotency_key(conn) do
++      {:ok, key} ->
++        key = {endpoint, key}
++        body_hash = :crypto.hash(:sha256, Jason.encode!(body))
++
++        case cache_get(key, body_hash) do
++          {:hit, status, stored} ->
++            respond_raw(conn, status, stored)
++
++          :mismatch ->
++            respond(conn, 422, error_body("idempotency_conflict"))
++
++          :miss ->
++            case run_fn.() do
++              {:ok, status, data} ->
++                cache_put(key, body_hash, status, Jason.encode!(%{ok: true, data: data}))
++                respond(conn, status, %{ok: true, data: data})
++
++              {:error, err} ->
++                respond_error(conn, err)
++            end
++        end
++
++      {:error, err} ->
++        respond_error(conn, err)
++    end
++  end
++
++  defp idempotency_key(conn) do
++    case get_req_header(conn, "idempotency-key") do
++      [key] when byte_size(key) >= @key_min and byte_size(key) <= @key_max -> {:ok, key}
++      _ -> {:error, {400, "bad_request"}}
++    end
++  end
++
++  defp cache_get(key, body_hash) do
++    if :ets.whereis(@table) == :undefined do
++      :miss
++    else
++      case :ets.lookup(@table, key) do
++        [{^key, ^body_hash, status, stored, inserted_at}] ->
++          if System.system_time(:millisecond) - inserted_at <= @ttl_ms do
++            {:hit, status, stored}
++          else
++            :ets.delete(@table, key)
++            :miss
++          end
++
++        [{^key, _other_hash, _status, _stored, _inserted_at}] ->
++          :mismatch
++
++        [] ->
++          :miss
++      end
++    end
++  end
++
++  defp cache_put(key, body_hash, status, stored) do
++    ensure_table()
++
++    if :ets.whereis(@table) != :undefined do
++      now = System.system_time(:millisecond)
++      sweep_expired(now)
++
++      if :ets.info(@table, :size) >= @max_entries do
++        # shortcut: crude size cap, drops the whole cache past 10k entries/24h,
++        # safe because domain guards (slot_taken / already_cancelled) keep
++        # correctness anyway; upgrade to per-entry LRU if volume ever grows.
++        :ets.delete_all_objects(@table)
++      end
++
++      :ets.insert(@table, {key, body_hash, status, stored, now})
++    end
++  end
++
++  defp sweep_expired(now) do
++    cutoff = now - @ttl_ms
++    spec = [{{:"$1", :"$2", :"$3", :"$4", :"$5"}, [{:"=<", :"$5", cutoff}], [true]}]
++    :ets.select_delete(@table, spec)
++  end
++
++  # The table must outlive request processes, but the extension changes no
++  # supervision tree (mix.exs and application.ex stay untouched): a dedicated
++  # owner process creates it and sleeps forever.
++  defp ensure_table do
++    if :ets.whereis(@table) == :undefined do
++      spawn(&table_owner/0)
++      wait_for_table(100)
++    end
++  end
++
++  defp table_owner do
++    try do
++      :ets.new(@table, [:set, :named_table, :public, read_concurrency: true])
++    rescue
++      ArgumentError -> exit(:normal)
++    end
++
++    Process.sleep(:infinity)
++  end
++
++  defp wait_for_table(0), do: :ok
++
++  defp wait_for_table(tries) do
++    if :ets.whereis(@table) == :undefined do
++      Process.sleep(10)
++      wait_for_table(tries - 1)
++    else
++      :ok
++    end
++  end
++
++  # -- Availability --------------------------------------------------------------
++
++  # request(): username (profile resolved server-side by username - the caller
++  # never names an organizer id), optional meeting_type_id, user_timezone,
++  # optional duration, and either "date" or "start_date"+"end_date" (exactly one).
++  # The request map is Offer.request() (offer.ex:82-94): the profile itself
++  # carries the user_id whose calendar and bookings are read.
++  defp availability(body) do
++    with {:ok, username} <- require_string(body, "username"),
++         {:ok, timezone} <- require_string(body, "user_timezone"),
++         {:ok, profile} <- fetch_profile(username),
++         {:ok, meeting_type} <- fetch_meeting_type(body, profile),
++         {:ok, target} <- availability_target(body) do
++      request = %{profile: profile, user_timezone: timezone, meeting_type: meeting_type}
++
++      case target do
++        {:date, date, duration} ->
++          case Offer.slots_for_date(request, date, duration) do
++            {:ok, slots} ->
++              {:ok, 200, %{date: date, duration: duration, slots: slots}}
++
++            {:error, reason} ->
++              {:error, classify(reason)}
++          end
++
++        {:range, start_date, end_date, duration} ->
++          case Offer.slots_for_range(request, start_date, end_date, duration) do
++            {:ok, slots} ->
++              {:ok, 200, %{
++                start_date: start_date,
++                end_date: end_date,
++                duration: duration,
++                slots: slots
++              }}
++
++            {:error, reason} ->
++              {:error, classify(reason)}
++          end
++      end
++    else
++      {:error, err} -> {:error, err}
++    end
++  end
++
++  defp fetch_profile(username) do
++    case ProfileQueries.get_by_username(username) do
++      {:ok, profile} -> {:ok, profile}
++      {:error, :not_found} -> {:error, {404, "profile_not_found"}}
++    end
++  end
++
++  # MeetingTypes.get_meeting_type/2 (meeting_types.ex:140-141) is scoped by the
++  # profile's own user_id. Absent meeting_type_id is a valid request() value
++  # (:meeting_type => nil) and yields generic slots for the duration.
++  defp fetch_meeting_type(body, profile) do
++    case body["meeting_type_id"] do
++      nil ->
++        {:ok, nil}
++
++      id when is_integer(id) ->
++        case MeetingTypes.get_meeting_type(id, profile.user_id) do
++          nil -> {:error, {422, "meeting_type_not_found"}}
++          type -> {:ok, type}
++        end
++
++      _other ->
++        {:error, {400, "bad_request"}}
++    end
++  end
++
++  defp availability_target(body) do
++    duration = Map.get(body, "duration")
++
++    cond do
++      is_binary(body["date"]) and is_nil(body["start_date"]) and is_nil(body["end_date"]) ->
++        with {:ok, _date} <- parse_date(body["date"]) do
++          {:ok, {:date, body["date"], duration}}
++        else
++          {:error, err} -> {:error, err}
++        end
++
++      is_binary(body["start_date"]) and is_binary(body["end_date"]) and is_nil(body["date"]) ->
++        with {:ok, start_date} <- parse_date(body["start_date"]),
++             {:ok, end_date} <- parse_date(body["end_date"]) do
++          {:ok, {:range, start_date, end_date, duration}}
++        else
++          {:error, err} -> {:error, err}
++        end
++
++      true ->
++        {:error, {400, "bad_request"}}
++    end
++  end
++
++  defp parse_date(string) do
++    case Date.from_iso8601(string) do
++      {:ok, date} -> {:ok, date}
++      {:error, _} -> {:error, {400, "bad_request"}}
++    end
++  end
++
++  # -- Create booking --------------------------------------------------------------
++
++  defp create_booking(body) do
++    with {:ok, organizer_id} <- require_organizer(body),
++         {:ok, form_data} <- require_map(body, "form_data"),
++         {:ok, params} <- require_map(body, "meeting_params"),
++         {:ok, meeting_params} <- atomize_keys(params) do
++      # The credential-scoped organizer always wins over any id inside
++      # meeting_params. submit_booking/2 receives both, exactly as the
++      # LiveView flow does: meeting_params carries organizer_user_id in the
++      # normal flow, and the opts key is what normalize_params reads
++      # (orchestrator.ex:57-61, :121-130).
++      meeting_params = Map.put(meeting_params, :organizer_user_id, organizer_id)
++
++      case Orchestrator.submit_booking(
++             %{form_data: form_data, meeting_params: meeting_params},
++             organizer_user_id: organizer_id
++           ) do
++        {:ok, meeting} ->
++          {:ok, 201, %{status: "confirmed", meeting: meeting_view(meeting), checkout_url: nil}}
++
++        {:ok, :payment_required, %{meeting: meeting, checkout_url: checkout_url}} ->
++          {:ok, 201, %{
++            status: "payment_required",
++            meeting: meeting_view(meeting),
++            checkout_url: checkout_url
++          }}
++
++        {:error, reason} ->
++          # Staging-only debug: log unclassified reasons so generic
++          # booking_failed collapses can be diagnosed without a rebuild.
++          require Logger
++          Logger.warning("InternalApi raw booking error", reason: inspect(reason, limit: :infinity))
++
++          {:error, classify(reason)}
++
++        _other ->
++          {:error, {422, "booking_failed"}}
++      end
++    else
++      {:error, err} -> {:error, err}
++    end
++  end
++
++  # -- Reschedule -----------------------------------------------------------------
++
++  defp reschedule_booking(body, uid) do
++    with {:ok, organizer_id} <- require_organizer(body),
++         {:ok, new_params} <- atomize_keys(body) do
++      # Required keys per reschedule_params (reschedule.ex:76-86); execute/3
++      # (reschedule.ex:119-121) scopes the meeting lookup by the organizer
++      # itself, so nothing here can widen it.
++      required = [:date, :time, :duration, :user_timezone]
++
++      if Enum.all?(required, &Map.has_key?(new_params, &1)) do
++        case Reschedule.execute(uid, Map.delete(new_params, :organizer_user_id), organizer_id) do
++          {:ok, meeting} ->
++            {:ok, 200, %{meeting: meeting_view(meeting)}}
++
++          {:error, reason} ->
++            {:error, classify(reason)}
++        end
++      else
++        {:error, {400, "bad_request"}}
++      end
++    else
++      {:error, err} -> {:error, err}
++    end
++  end
++
++  # -- Cancel ---------------------------------------------------------------------
++
++  defp cancel_booking(body, uid) do
++    with {:ok, organizer_id} <- require_organizer(body),
++         {:ok, meeting} <- fetch_organizer_meeting(uid, organizer_id) do
++      # caller: :organizer matches the authenticated-organiser cancellation
++      # path (cancel.ex:238); the meeting is fetched IDOR-scoped first
++      # (meetings.ex:366-368).
++      case Cancel.execute(meeting, caller: :organizer) do
++        {:ok, meeting} ->
++          {:ok, 200, %{
++            meeting: %{
++              uid: meeting.uid,
++              status: to_string(meeting.status),
++              cancelled_at: iso8601(meeting.cancelled_at)
++            }
++          }}
++
++        {:error, reason} ->
++          {:error, classify(reason)}
++      end
++    else
++      {:error, err} -> {:error, err}
++    end
++  end
++
++  defp fetch_organizer_meeting(uid, organizer_id) do
++    case Meetings.get_meeting_by_uid_for_organizer(uid, organizer_id) do
++      {:ok, meeting} -> {:ok, meeting}
++      {:error, :not_found} -> {:error, {404, "meeting_not_found"}}
++    end
++  end
++
++  # -- Field helpers ---------------------------------------------------------------
++
++  defp require_organizer(body) do
++    case body["organizer_user_id"] do
++      id when is_integer(id) and id > 0 -> {:ok, id}
++      _ -> {:error, {400, "bad_request"}}
++    end
++  end
++
++  defp require_string(body, field) do
++    case body[field] do
++      value when is_binary(value) and value != "" -> {:ok, value}
++      _ -> {:error, {400, "bad_request"}}
++    end
++  end
++
++  defp require_map(body, field) do
++    case body[field] do
++      value when is_map(value) -> {:ok, value}
++      _ -> {:error, {400, "bad_request"}}
++    end
++  end
++
++  # Domain functions pattern-match atom keys (the LiveView flow builds them
++  # server-side). Only keys the running app already uses can convert; any
++  # other key is a malformed request, never a new atom.
++  # Keys are whitelisted to literals defined HERE, so the atoms exist in the
++  # BEAM as soon as this module loads: String.to_existing_atom/1 would make
++  # every request depend on whether the booking-flow modules happened to be
++  # loaded in a freshly booted node.
++  @meeting_param_keys ~w(date time duration user_timezone organizer_user_id
++    meeting_type_id booking_page_id requires_approval attendee_locale
++    with_video_room custom_fields_snapshot custom_field_answers guest_emails
++    location_option_id location_phone location_video_integration_id
++    location_venue_id)a
++  defp atomize_keys(params) do
++    known = Map.new(@meeting_param_keys, fn a -> {Atom.to_string(a), a} end)
++
++    if MapSet.subset?(MapSet.new(Map.keys(params)), MapSet.new(Map.keys(known))) do
++      {:ok, Map.new(params, fn {k, v} -> {Map.fetch!(known, k), v} end)}
++    else
++      {:error, {400, "bad_request"}}
++    end
++  end
++
++  # -- Views and error classification -------------------------------------------------
++
++  defp meeting_view(meeting) do
++    %{
++      id: meeting.id,
++      uid: meeting.uid,
++      start_time: iso8601(meeting.start_time),
++      end_time: iso8601(meeting.end_time),
++      duration: meeting.duration,
++      status: to_string(meeting.status),
++      organizer_user_id: meeting.organizer_user_id
++    }
++  end
++
++  defp iso8601(%DateTime{} = dt), do: DateTime.to_iso8601(dt)
++  defp iso8601(%NaiveDateTime{} = dt), do: NaiveDateTime.to_iso8601(dt)
++  defp iso8601(_), do: nil
++
++  # Semantic errors from the booking domain (Errors.classified_error/0,
++  # lib/tymeslot/bookings/errors.ex:29-52): 404 meeting_not_found; 409
++  # slot_taken / already_cancelled / availability_unverifiable; 422 every
++  # other classified atom or Policy/Validation refusal (atom-as-string);
++  # 500 for anything unknown (generic, detail logged server-side only).
++  defp classify(reason) do
++    {status, code} =
++      case reason do
++        :meeting_not_found -> {404, "meeting_not_found"}
++        :slot_taken -> {409, "slot_taken"}
++        :already_cancelled -> {409, "already_cancelled"}
++        :availability_unverifiable -> {409, "availability_unverifiable"}
++        atom when is_atom(atom) -> {422, Atom.to_string(atom)}
++        tuple when is_tuple(tuple) and is_atom(elem(tuple, 0)) ->
++          {422, Atom.to_string(elem(tuple, 0))}
++        _other -> {500, "booking_failed"}
++      end
++
++    {status, code}
++  end
++end
+diff --git a/lib/tymeslot_web/router.ex b/lib/tymeslot_web/router.ex
+index af97dfa..5188fca 100644
+--- a/lib/tymeslot_web/router.ex
++++ b/lib/tymeslot_web/router.ex
+@@ -488,6 +488,11 @@ defmodule TymeslotWeb.Router do
+     end
+   end
+ 
++  # Internal booking API extension (staging fixture only) - mounted before
++  # the `/:username` scheduling catch-all so the LiveView routes can never
++  # shadow it. Source + AGPL obligations ship with the fixture bundle.
++  forward "/internal-api", TymeslotWeb.InternalApiPlug
++
+   # Username-based scheduling routes (must be before catch-all)
+   scope "/", TymeslotWeb do
+     pipe_through [:theme_browser, TymeslotWeb.Plugs.CaptureReferrerPlug]

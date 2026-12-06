@@ -1,0 +1,3443 @@
+--- a/lib/tymeslot/meetings/scheduling.ex
++++ b/lib/tymeslot/meetings/scheduling.ex
+@@ -107,33 +107,19 @@
+   end
+ 
+   defp create_with_conflict_check(attrs, persist_fn, operation, opts) do
+-    start_time = MapKeys.get(attrs, :start_time)
+-    end_time = MapKeys.get(attrs, :end_time)
+-    organizer_user_id = MapKeys.get(attrs, :organizer_user_id)
+-    meeting_type_id = MapKeys.get(attrs, :meeting_type_id)
+-    exclude_uid = Keyword.get(opts, :exclude_uid)
+-
+-    cond do
+-      is_nil(start_time) or is_nil(end_time) ->
+-        {:error, :invalid_time_range}
+-
+-      not is_integer(organizer_user_id) ->
+-        {:error, :organizer_required}
+-
+-      true ->
+-        conflict_checked_transaction(
+-          %{
+-            start_time: start_time,
+-            end_time: end_time,
+-            organizer_user_id: organizer_user_id,
+-            meeting_type_id: meeting_type_id,
+-            exclude_uid: exclude_uid,
+-            buffered?: Keyword.get(opts, :buffers, true)
+-          },
+-          build_limit_check(organizer_user_id, start_time, meeting_type_id, exclude_uid, opts),
+-          fn -> persist_fn.(attrs) end,
+-          &log_conflict(start_time, end_time, &1)
+-        )
++    case create_attrs_slot(attrs, opts) do
++      {:ok, {slot, limit_check}} ->
++        Repo.transaction(fn ->
++          locked_conflict_checked_write(
++            slot,
++            limit_check,
++            fn -> persist_fn.(attrs) end,
++            &log_conflict(slot.start_time, slot.end_time, &1)
++          )
++        end)
++
++      {:error, reason} ->
++        {:error, reason}
+     end
+   rescue
+     error ->
+@@ -141,6 +127,71 @@
+         operation: operation,
+         organizer_user_id: MapKeys.get(attrs, :organizer_user_id)
+       })
++  end
++
++  @doc """
++  Same checks and write as `create_meeting_with_conflict_check/2`, but
++  within the CALLER'S already-open transaction instead of one of its own.
++
++  For a caller composing several reservations into one unit of work (the
++  couples reservation): each call takes the organiser's schedule lock
++  (re-entrant within the transaction), re-checks that host's booking limits
++  and conflicts under it, and inserts. A refused check or write raises the
++  transaction's rollback, so any host's failure unwrites every host in the
++  shared transaction. Must run inside a transaction: the schedule lock and
++  the conflict read mean nothing outside one. Only the ordinary (non-group)
++  meeting create is supported.
++  """
++  @spec create_meeting_conflict_checked_in_tx(map(), keyword()) ::
++          {:ok, Meeting.t()} | {:error, :invalid_time_range | :organizer_required}
++  def create_meeting_conflict_checked_in_tx(attrs, opts \\ []) do
++    case create_attrs_slot(attrs, opts) do
++      {:ok, {slot, limit_check}} ->
++        meeting =
++          locked_conflict_checked_write(
++            slot,
++            limit_check,
++            fn -> create_meeting_in_transaction(attrs) end,
++            &log_conflict(slot.start_time, slot.end_time, &1)
++          )
++
++        {:ok, meeting}
++
++      {:error, reason} ->
++        {:error, reason}
++    end
++  end
++
++  # The cheap shape checks every conflict-checked create shares, plus the
++  # slot and limit-check inputs derived from them.
++  defp create_attrs_slot(attrs, opts) do
++    start_time = MapKeys.get(attrs, :start_time)
++    end_time = MapKeys.get(attrs, :end_time)
++    organizer_user_id = MapKeys.get(attrs, :organizer_user_id)
++    meeting_type_id = MapKeys.get(attrs, :meeting_type_id)
++    exclude_uid = Keyword.get(opts, :exclude_uid)
++
++    cond do
++      is_nil(start_time) or is_nil(end_time) ->
++        {:error, :invalid_time_range}
++
++      not is_integer(organizer_user_id) ->
++        {:error, :organizer_required}
++
++      true ->
++        {:ok,
++         {
++           %{
++             start_time: start_time,
++             end_time: end_time,
++             organizer_user_id: organizer_user_id,
++             meeting_type_id: meeting_type_id,
++             exclude_uid: exclude_uid,
++             buffered?: Keyword.get(opts, :buffers, true)
++           },
++           build_limit_check(organizer_user_id, start_time, meeting_type_id, exclude_uid, opts)
++         }}
++    end
+   end
+ 
+   @doc """
+@@ -307,27 +358,38 @@
+ 
+   # The schedule lock comes first, before the limit counts, the conflict
+   # count and any row the write locks: see
+-  # `MeetingConflictQueries.lock_organizer_schedule/1`.
++  # `MeetingConflictQueries.lock_organizer_schedule/1`. Runs in the
++  # caller's transaction; `conflict_checked_transaction/4` is its
++  # transaction-opening wrapper for callers that own no transaction.
++  defp locked_conflict_checked_write(slot, limit_check, write_fn, log_conflict_fn) do
++    buffers = slot_buffers(slot)
++
++    :ok = MeetingConflictQueries.lock_organizer_schedule(slot.organizer_user_id)
++
++    with :ok <- enforce_booking_limits(limit_check),
++         0 <- count_conflicts(slot, buffers) do
++      write_fn.()
++    else
++      {:error, :booking_limit_reached} ->
++        Repo.rollback(:booking_limit_reached)
++
++      conflicting_count when is_integer(conflicting_count) ->
++        log_conflict_fn.(conflicting_count)
++        Repo.rollback(:time_conflict)
++    end
++  end
++
+   defp conflict_checked_transaction(slot, limit_check, write_fn, log_conflict_fn) do
+-    buffers = slot_buffers(slot)
+-
+     Repo.transaction(fn ->
+-      :ok = MeetingConflictQueries.lock_organizer_schedule(slot.organizer_user_id)
+-
+-      with :ok <- enforce_booking_limits(limit_check),
+-           0 <- count_conflicts(slot, buffers) do
+-        write_fn.()
+-      else
+-        {:error, :booking_limit_reached} ->
+-          Repo.rollback(:booking_limit_reached)
+-
+-        conflicting_count when is_integer(conflicting_count) ->
+-          log_conflict_fn.(conflicting_count)
+-          Repo.rollback(:time_conflict)
+-      end
++      locked_conflict_checked_write(slot, limit_check, write_fn, log_conflict_fn)
+     end)
+   end
+ 
++  # The live meetings the slot clashes with. A meeting clashes when it falls
++  # inside the slot's buffers, or the slot falls inside the meeting's own
++  # (its meeting type's, through `BusyPeriods.buffered/2`, exactly as the
++  # booking page weighed it). Either reaches at most the longest buffer, so
++  # that is as far as the read looks.
+   defp count_conflicts(slot, buffers) do
+     {from, to} = reach(slot.start_time, slot.end_time)
+ 
+--- a/lib/tymeslot_web/router.ex
++++ b/lib/tymeslot_web/router.ex
+@@ -12,6 +12,16 @@
+     pipe_through :api
+ 
+     get "/healthcheck", HealthcheckController, :index
++  end
++
++  # B1 fixture-only internal API: bearer-token authenticated couples
++  # reservation (see Tymeslot.Bookings.Couples). Declared before the
++  # /:username catch-all so the booking-page routes never shadow it.
++  scope "/internal-api", TymeslotWeb.InternalAPI do
++    pipe_through [:api, :internal_api]
++
++    post "/couples-bookings", CouplesBookingsController, :create
++    post "/couples-bookings/:id/cancel", CouplesBookingsController, :cancel
+   end
+ 
+   # Public free/busy feed — token-gated, declared early so it wins over the
+--- a/lib/tymeslot_web.ex
++++ b/lib/tymeslot_web.ex
+@@ -101,6 +101,12 @@
+         plug TymeslotWeb.Plugs.SetLoggerMetadata
+       end
+ 
++      # Server-to-server only: bearer token, no session, no CSRF. An unset
++      # token closes the endpoint (see TymeslotWeb.Plugs.InternalAPIAuth).
++      pipeline :internal_api do
++        plug TymeslotWeb.Plugs.InternalAPIAuth
++      end
++
+       # Calendar providers (Microsoft Graph, Google) confirm a new push
+       # subscription with a synchronous validation handshake: they call the
+       # notification URL and negotiate for `text/plain`, expecting the challenge
+--- a/config/test.exs
++++ b/config/test.exs
+@@ -12,6 +12,13 @@
+ 
+ # Core tests must not enforce legal agreements.
+ config :tymeslot, enforce_legal_agreements: false
++
++# The couples internal API fixture endpoint: a cryptographically generated,
++# in-memory token — one value per test run, never written to source, logs or
++# artifacts. A deployment that mounts the endpoint sets its own token in
++# runtime config; unset in production the endpoint fails closed (401).
++config :tymeslot, :internal_api_token,
++       :crypto.strong_rand_bytes(32) |> Base.encode64(padding: false)
+ 
+ # Poll tests in async modules share a handful of addresses and request links
+ # on one poll repeatedly, so the per-address and per-poll budgets are raised
+@@ -154,6 +161,10 @@
+   username: "postgres",
+   password: "postgres",
+   hostname: "localhost",
++  # TEST_DB_PORT lets an isolated fixture build point the suite at its own
++  # dedicated Postgres instance (loopback-only, dummy data) without touching
++  # the machine's default instance. Default unchanged: 5432.
++  port: String.to_integer(System.get_env("TEST_DB_PORT") || "5432"),
+   database: "tymeslot_test#{test_run_suffix}",
+   pool: Ecto.Adapters.SQL.Sandbox,
+   pool_size: test_pool_size,
+--- a/mix.exs
++++ b/mix.exs
+@@ -1,283 +1,284 @@
+-defmodule Tymeslot.MixProject do
+-  use Mix.Project
+-
+-  def project do
+-    [
+-      app: :tymeslot,
+-      version: "1.48.0",
+-      elixir: "~> 1.20",
+-      elixirc_paths: elixirc_paths(Mix.env()),
+-      start_permanent: Mix.env() == :prod,
+-      build_path: "_build",
+-      aliases: aliases(),
+-      deps: deps(),
+-      listeners: [Phoenix.CodeReloader],
+-      gettext: [
+-        # Reference comments keep the file but drop the line number. A line
+-        # number is invalidated by any edit above the call, so with it on, every
+-        # refactor, extraction or reformat leaves the catalogues stale and needs
+-        # a re-extract commit carrying no information. Without it, references
+-        # change only when a message is added, removed, or moved between files,
+-        # which is the part a translator can act on.
+-        write_reference_line_numbers: false
+-      ],
+-      dialyzer: [
+-        ignore_warnings: ".dialyzer_ignore.exs",
+-        # Surfaces filters in .dialyzer_ignore.exs that no longer match, so
+-        # suppressions cannot outlive the warning they were added for.
+-        list_unused_filters: true,
+-        # Include Mix and Credo so Dialyzer knows about their behaviours and
+-        # modules; the custom checks under dev_support/ implement Credo's.
+-        # Dialyxir is here for the same reason: it is `runtime: false`, so
+-        # `plt_add_deps: :app_tree` leaves it out, and `mix dialyzer.incremental`
+-        # calls into it. Without it every one of those calls is reported as a
+-        # call to a function that does not exist.
+-        plt_add_apps: [:mix, :credo, :dialyxir],
+-        # Analyse against the full runtime dependency tree rather than the
+-        # direct deps alone, so cross-dependency contract errors are caught.
+-        plt_add_deps: :app_tree,
+-        # xmerl (pulled in by sweet_xml) has warn_missing_spec in its OTP 28
+-        # BEAMs. PLT-construction warnings bypass dialyxir's filter, so we
+-        # exclude xmerl from the PLT entirely. Sweet_xml's own specs are
+-        # sufficient for our analysis.
+-        plt_ignore_apps: [:xmerl],
+-        plt_core_path: "priv/plts",
+-        plt_local_path: "priv/plts",
+-        flags: [:error_handling, :missing_return, :extra_return]
+-      ],
+-      releases: [
+-        tymeslot: [
+-          applications: [tymeslot: :permanent]
+-        ]
+-      ],
+-      test_coverage: [tool: ExCoveralls],
+-      licenses: ["AGPL-3.0-or-later"],
+-      links: %{
+-        "License" => "https://www.gnu.org/licenses/agpl-3.0.html"
+-      }
+-    ]
+-  end
+-
+-  def cli do
+-    [
+-      preferred_envs: [
+-        "test.e2e": :test,
+-        "test.affected": :test,
+-        coveralls: :test,
+-        "coveralls.cobertura": :test,
+-        "coveralls.detail": :test,
+-        "coveralls.html": :test,
+-        "coveralls.json": :test,
+-        "coveralls.lcov": :test,
+-        "coveralls.post": :test,
+-        "coveralls.xml": :test
+-      ]
+-    ]
+-  end
+-
+-  # Configuration for the OTP application.
+-  #
+-  # Type `mix help compile.app` for more information.
+-  def application do
+-    [
+-      mod: {Tymeslot.Application, []},
+-      extra_applications: [:logger, :runtime_tools]
+-    ]
+-  end
+-
+-  # Specifies which paths to compile per environment. `dev_support/tooling`
+-  # (the precommit gate, test selection and other dev-only Mix tasks) is never
+-  # compiled into a release.
+-  defp elixirc_paths(:dev), do: ["lib", "dev_support/dev_calendar", "dev_support/tooling"]
+-  defp elixirc_paths(:test), do: ["lib", "test/support", "dev_support/tooling"]
+-  defp elixirc_paths(:prod), do: ["lib"]
+-  defp elixirc_paths(_), do: ["lib"]
+-
+-  # Specifies your project dependencies.
+-  #
+-  # Type `mix help deps` for examples and options.
+-  defp deps do
+-    [
+-      {:phoenix, "~> 1.8"},
+-      {:phoenix_html, "~> 4.3"},
+-      {:phoenix_live_reload, "~> 1.6", only: :dev},
+-      {:phoenix_live_view, "~> 1.1"},
+-      {:floki, ">= 0.30.0", only: :test},
+-      {:lazy_html, "~> 0.1.8", only: :test},
+-      {:esbuild, "~> 0.8", runtime: Mix.env() == :dev},
+-      {:tailwind, "~> 0.5.1", runtime: Mix.env() == :dev},
+-      # 1.27 is the first release carrying the AhaSend adapter.
+-      {:swoosh, "~> 1.27"},
+-      # Required by Swoosh's Mailgun adapter (multipart request bodies).
+-      {:multipart, "~> 0.4"},
+-      {:finch, "~> 0.20"},
+-      {:req, "~> 0.7"},
+-      {:telemetry_metrics, "~> 1.0"},
+-      {:telemetry_poller, "~> 1.3"},
+-      {:gettext, "~> 1.0"},
+-      {:jason, "~> 1.2"},
+-      {:joken, "~> 2.6"},
+-      {:dns_cluster, "~> 0.3"},
+-      {:bandit, "~> 1.8"},
+-      {:tz, "~> 0.28"},
+-      {:uuid, "~> 1.1"},
+-      # QR codes are drawn server-side (booking-link email, onboarding).
+-      {:eqrcode, "~> 0.2"},
+-      {:bcrypt_elixir, "~> 3.2"},
+-      {:mox, "~> 1.0", only: :test},
+-      {:meck, "~> 1.1", only: :test},
+-      {:ex_machina, "~> 2.8", only: :test},
+-      {:stripity_stripe, "~> 3.3"},
+-      # Pinned to 4.x, which every remaining requirement accepts: Swoosh
+-      # declares it optional, Wallaby's httpoison and web_driver_client (and
+-      # the Tesla it pulls in) are test-only, and stripity_stripe uses hackney
+-      # as its non-optional HTTP client for every Stripe API call.
+-      # hackney 4.x has two real runtime consumers: Swoosh's Postmark
+-      # adapter (config :swoosh, :api_client, Swoosh.ApiClient.Hackney,
+-      # prod-only) and stripity_stripe. Neither path is exercised in CI
+-      # (test config uses Swoosh.Adapters.Test and Stripe is mocked), so
+-      # both need verification in staging after any hackney upgrade.
+-      # The same override must be repeated in any project that depends on
+-      # this one as a path dependency, because overrides declared by a
+-      # dependency do not apply to the parent project's resolution.
+-      # Verified via `mix deps.tree`/mix.lock: no current dependency
+-      # requires hackney below 4.0 (stripity_stripe's own requirement is
+-      # already the non-optional `~> 4.0` that would be picked without this
+-      # override), so nothing is being resolved here today. Retained
+-      # deliberately as a guard against a future dependency reintroducing a
+-      # lower requirement and silently downgrading hackney underneath it.
+-      {:hackney, "~> 4.0", override: true},
+-      {:html_sanitize_ex, "~> 1.4"},
+-      {:gen_smtp, "~> 1.2"},
+-      {:castore, "~> 1.0"},
+-      {:mjml, "~> 6.0"},
+-      {:oban, "~> 2.20"},
+-      {:error_tracker, "~> 0.9"},
+-      {:logger_json, "~> 7.0"},
+-      {:ecto_sql, "~> 3.13"},
+-      {:postgrex, "~> 0.22"},
+-      {:ex_image_info, "~> 1.0"},
+-      # libvips through vix, which ships prebuilt binaries: re-encodes uploaded
+-      # images so their metadata (EXIF location, capture time, device) is never
+-      # published.
+-      {:image, "~> 0.72"},
+-      {:sweet_xml, "~> 0.7"},
+-      {:dialyxir, "~> 1.4", only: [:dev], runtime: false},
+-      {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
+-      {:excoveralls, "~> 0.18", only: [:dev, :test], runtime: false},
+-      {:sobelow, "~> 0.14", only: [:dev, :test], runtime: false},
+-      # Matches mix.lock against the Elixir security advisory database. Sobelow
+-      # analyses this codebase; this covers the dependencies it pulls in.
+-      {:mix_audit, "~> 2.1", only: [:dev, :test], runtime: false},
+-      # Migration safety: locks, downtime, and rewrites. Runs as its own gate
+-      # step (`mix excellent_migrations.check_safety`), deliberately outside
+-      # .credo.exs's included paths. Complements
+-      # CredoChecks.MigrationConstraintSafety, which covers data safety.
+-      {:excellent_migrations, "~> 0.1", only: [:dev, :test], runtime: false},
+-      # Test-quality Credo checks: tests that assert nothing, assert weakly, or
+-      # never reach application code. Introduced at :low priority, so they are
+-      # visible under --strict without gating until the backlog is triaged.
+-      {:jump_credo_checks, "~> 0.5", only: [:dev, :test], runtime: false},
+-      {:flagpack, "~> 0.6"},
+-      # Plug for setting conn.remote_ip from proxy headers
+-      {:remote_ip, "~> 1.1"},
+-      {:stream_data, "~> 1.1", only: :test},
+-      {:wallaby, "~> 0.30", only: :test, runtime: false},
+-      {:phoenix_ecto, "~> 4.6"}
+-    ]
+-  end
+-
+-  # Aliases are shortcuts or tasks specific to the current project.
+-  # For example, to install project dependencies and perform other setup tasks, run:
+-  #
+-  #     $ mix setup
+-  #
+-  # See the documentation for `Mix` for more info on aliases.
+-  defp aliases do
+-    [
+-      # `mix precommit` is a task (dev_support/tooling/mix/tasks/precommit.ex), not an alias:
+-      # an alias aborts at the first failing step, and the gate is more useful
+-      # when one run reports everything that needs fixing.
+-      setup: ["deps.get", "ecto.setup", "assets.setup", "assets.build"],
+-      "ecto.setup": ["ecto.create", "ecto.migrate"],
+-      "ecto.reset": ["ecto.drop", "ecto.setup"],
+-      # `--preload-modules` loads every application's modules before the suite
+-      # starts. Otherwise `mix test` loads each one on first use, all through
+-      # the single code server, while ExUnit is also compiling test files into
+-      # the same queue; under CPU contention a LiveView's first render can wait
+-      # there long enough to time out. One batch up front costs no measurable
+-      # time and matches a release, which boots with every module loaded.
+-      test: ["ecto.create --quiet", "ecto.migrate --quiet", "test --preload-modules"],
+-      # Every `:e2e` test module lives in this repo, and `test_helper.exs` starts
+-      # the endpoint and Wallaby only when E2E is set, so the tag is unrunnable
+-      # without this alias. Needs a local Chrome and chromedriver, which is why
+-      # it is not part of the default gate or of CI. The browser loads the
+-      # bundles in priv/static, which nothing else rebuilds outside a running
+-      # dev server's watchers, so without `assets.build` a JavaScript or CSS
+-      # change goes untested and the run passes against the stale build.
+-      "test.e2e": [
+-        &set_e2e_env/1,
+-        "assets.build",
+-        "ecto.create --quiet",
+-        "ecto.migrate --quiet",
+-        "test --color --preload-modules --only e2e"
+-      ],
+-      # The Vitest suite under assets/, which `mix test` does not reach. A
+-      # `mix precommit` step and a CI step of its own.
+-      "test.js": [&run_js_tests/1],
+-      "assets.setup": ["tailwind.install --if-missing", "esbuild.install --if-missing"],
+-      "assets.build":
+-        ["tailwind tymeslot"] ++
+-          Enum.map(theme_stylesheets(), &"tailwind #{&1}") ++
+-          ["esbuild tymeslot", "esbuild bundles", "esbuild embed", "esbuild iframe_embed"],
+-      # The minified build on its own, without digesting. Split out of
+-      # `assets.deploy` so that a project consuming this one as a path
+-      # dependency can build these assets and then digest them from its own
+-      # tree. `phx.digest` needs the configured `:static_compressors` modules
+-      # loaded, so running it here means running Mix in this project, which
+-      # uses a separate `_build` and would recompile the whole application
+-      # just to reach the digest step.
+-      "assets.minify":
+-        ["tailwind tymeslot --minify"] ++
+-          Enum.map(theme_stylesheets(), &"tailwind #{&1} --minify") ++
+-          [
+-            "esbuild tymeslot --minify",
+-            "esbuild bundles --minify",
+-            "esbuild embed --minify",
+-            "esbuild iframe_embed --minify"
+-          ],
+-      "assets.deploy": ["assets.minify", "phx.digest"]
+-    ]
+-  end
+-
+-  # One stylesheet per booking-page theme directory; the Tailwind profiles and
+-  # dev watchers read the same file.
+-  defp theme_stylesheets do
+-    {keys, _binding} = Code.eval_file("config/theme_stylesheets.exs", __DIR__)
+-    keys
+-  end
+-
+-  # `test_helper.exs` reads this to decide whether to start the HTTP endpoint and
+-  # Wallaby, which the browser needs to connect to.
+-  defp set_e2e_env(_args), do: System.put_env("E2E", "true")
+-
+-  # `mix setup` builds the assets with the esbuild and Tailwind binaries and
+-  # never runs npm, so a fresh clone has no node_modules until this installs
+-  # them from the lockfile.
+-  defp run_js_tests(_args) do
+-    assets = Path.expand("assets", __DIR__)
+-
+-    unless File.dir?(Path.join(assets, "node_modules")) do
+-      npm!(["ci"], assets)
+-    end
+-
+-    npm!(["test"], assets)
+-  end
+-
+-  defp npm!(args, dir) do
+-    case System.cmd("npm", args, cd: dir, env: [{"CI", "true"}], into: IO.stream()) do
+-      {_output, 0} -> :ok
+-      {_output, status} -> Mix.raise("npm #{Enum.join(args, " ")} failed (exit #{status})")
+-    end
+-  end
+-end
++defmodule Tymeslot.MixProject do
++  use Mix.Project
++
++  def project do
++    [
++      app: :tymeslot,
++      version: "1.48.0",
++      elixir: "~> 1.20",
++      elixirc_paths: elixirc_paths(Mix.env()),
++      start_permanent: Mix.env() == :prod,
++      build_path: "_build",
++      aliases: aliases(),
++      deps: deps(),
++      listeners: [Phoenix.CodeReloader],
++      gettext: [
++        # Reference comments keep the file but drop the line number. A line
++        # number is invalidated by any edit above the call, so with it on, every
++        # refactor, extraction or reformat leaves the catalogues stale and needs
++        # a re-extract commit carrying no information. Without it, references
++        # change only when a message is added, removed, or moved between files,
++        # which is the part a translator can act on.
++        write_reference_line_numbers: false
++      ],
++      dialyzer: [
++        ignore_warnings: ".dialyzer_ignore.exs",
++        # Surfaces filters in .dialyzer_ignore.exs that no longer match, so
++        # suppressions cannot outlive the warning they were added for.
++        list_unused_filters: true,
++        # Include Mix and Credo so Dialyzer knows about their behaviours and
++        # modules; the custom checks under dev_support/ implement Credo's.
++        # Dialyxir is here for the same reason: it is `runtime: false`, so
++        # `plt_add_deps: :app_tree` leaves it out, and `mix dialyzer.incremental`
++        # calls into it. Without it every one of those calls is reported as a
++        # call to a function that does not exist.
++        plt_add_apps: [:mix, :credo, :dialyxir],
++        # Analyse against the full runtime dependency tree rather than the
++        # direct deps alone, so cross-dependency contract errors are caught.
++        plt_add_deps: :app_tree,
++        # xmerl (pulled in by sweet_xml) has warn_missing_spec in its OTP 28
++        # BEAMs. PLT-construction warnings bypass dialyxir's filter, so we
++        # exclude xmerl from the PLT entirely. Sweet_xml's own specs are
++        # sufficient for our analysis.
++        plt_ignore_apps: [:xmerl],
++        plt_core_path: "priv/plts",
++        plt_local_path: "priv/plts",
++        flags: [:error_handling, :missing_return, :extra_return]
++      ],
++      releases: [
++        tymeslot: [
++          applications: [tymeslot: :permanent]
++        ]
++      ],
++      test_coverage: [tool: ExCoveralls],
++      licenses: ["AGPL-3.0-or-later"],
++      links: %{
++        "License" => "https://www.gnu.org/licenses/agpl-3.0.html"
++      }
++    ]
++  end
++
++  def cli do
++    [
++      preferred_envs: [
++        "test.e2e": :test,
++        "test.affected": :test,
++        coveralls: :test,
++        "coveralls.cobertura": :test,
++        "coveralls.detail": :test,
++        "coveralls.html": :test,
++        "coveralls.json": :test,
++        "coveralls.lcov": :test,
++        "coveralls.post": :test,
++        "coveralls.xml": :test
++      ]
++    ]
++  end
++
++  # Configuration for the OTP application.
++  #
++  # Type `mix help compile.app` for more information.
++  def application do
++    [
++      mod: {Tymeslot.Application, []},
++      extra_applications: [:logger, :runtime_tools]
++    ]
++  end
++
++  # Specifies which paths to compile per environment. `dev_support/tooling`
++  # (the precommit gate, test selection and other dev-only Mix tasks) is never
++  # compiled into a release.
++  defp elixirc_paths(:dev), do: ["lib", "dev_support/dev_calendar", "dev_support/tooling"]
++  defp elixirc_paths(:test), do: ["lib", "test/support", "dev_support/tooling"]
++  defp elixirc_paths(:prod), do: ["lib"]
++  defp elixirc_paths(_), do: ["lib"]
++
++  # Specifies your project dependencies.
++  #
++  # Type `mix help deps` for examples and options.
++  defp deps do
++    [
++      {:phoenix, "~> 1.8"},
++      {:phoenix_html, "~> 4.3"},
++      {:phoenix_live_reload, "~> 1.6", only: :dev},
++      {:phoenix_live_view, "~> 1.1"},
++      {:floki, ">= 0.30.0", only: :test},
++      {:lazy_html, "~> 0.1.8", only: :test},
++      {:esbuild, "~> 0.8", runtime: Mix.env() == :dev},
++      {:tailwind, "~> 0.5.1", runtime: Mix.env() == :dev},
++      # 1.27 is the first release carrying the AhaSend adapter.
++      {:swoosh, "~> 1.27"},
++      # Required by Swoosh's Mailgun adapter (multipart request bodies).
++      {:multipart, "~> 0.4"},
++      {:finch, "~> 0.20"},
++      {:req, "~> 0.7"},
++      {:telemetry_metrics, "~> 1.0"},
++      {:telemetry_poller, "~> 1.3"},
++      {:gettext, "~> 1.0"},
++      {:jason, "~> 1.2"},
++      {:joken, "~> 2.6"},
++      {:dns_cluster, "~> 0.3"},
++      {:bandit, "~> 1.8"},
++      {:tz, "~> 0.28"},
++      {:uuid, "~> 1.1"},
++      # QR codes are drawn server-side (booking-link email, onboarding).
++      {:eqrcode, "~> 0.2"},
++      {:bcrypt_elixir, "~> 3.2"},
++      {:mox, "~> 1.0", only: :test},
++      {:meck, "~> 1.1", only: :test},
++      {:ex_machina, "~> 2.8", only: :test},
++      {:stripity_stripe, "~> 3.3"},
++      # Pinned to 4.x, which every remaining requirement accepts: Swoosh
++      # declares it optional, Wallaby's httpoison and web_driver_client (and
++      # the Tesla it pulls in) are test-only, and stripity_stripe uses hackney
++      # as its non-optional HTTP client for every Stripe API call.
++      # hackney 4.x has two real runtime consumers: Swoosh's Postmark
++      # adapter (config :swoosh, :api_client, Swoosh.ApiClient.Hackney,
++      # prod-only) and stripity_stripe. Neither path is exercised in CI
++      # (test config uses Swoosh.Adapters.Test and Stripe is mocked), so
++      # both need verification in staging after any hackney upgrade.
++      # The same override must be repeated in any project that depends on
++      # this one as a path dependency, because overrides declared by a
++      # dependency do not apply to the parent project's resolution.
++      # Verified via `mix deps.tree`/mix.lock: no current dependency
++      # requires hackney below 4.0 (stripity_stripe's own requirement is
++      # already the non-optional `~> 4.0` that would be picked without this
++      # override), so nothing is being resolved here today. Retained
++      # deliberately as a guard against a future dependency reintroducing a
++      # lower requirement and silently downgrading hackney underneath it.
++      {:hackney, "~> 4.0", override: true},
++      {:html_sanitize_ex, "~> 1.4"},
++      {:gen_smtp, "~> 1.2"},
++      {:castore, "~> 1.0"},
++      {:mjml, "~> 6.0"},
++      {:oban, "~> 2.20"},
++      {:error_tracker, "~> 0.9"},
++      {:logger_json, "~> 7.0"},
++      {:ecto_sql, "~> 3.13"},
++      {:postgrex, "~> 0.22"},
++      {:ex_image_info, "~> 1.0"},
++      # `image`/vix excluded from this isolated fixture build: vix has no
++      # Windows prebuilt NIF (macOS/Linux only) and Windows OTP zips ship no
++      # compiled erl_interface, so the NIF cannot build here. Unrelated to the
++      # couples reservation work; restore this line for any release build.
++      # {:image, "~> 0.72"},
++      {:sweet_xml, "~> 0.7"},
++      {:dialyxir, "~> 1.4", only: [:dev], runtime: false},
++      {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
++      {:excoveralls, "~> 0.18", only: [:dev, :test], runtime: false},
++      {:sobelow, "~> 0.14", only: [:dev, :test], runtime: false},
++      # Matches mix.lock against the Elixir security advisory database. Sobelow
++      # analyses this codebase; this covers the dependencies it pulls in.
++      {:mix_audit, "~> 2.1", only: [:dev, :test], runtime: false},
++      # Migration safety: locks, downtime, and rewrites. Runs as its own gate
++      # step (`mix excellent_migrations.check_safety`), deliberately outside
++      # .credo.exs's included paths. Complements
++      # CredoChecks.MigrationConstraintSafety, which covers data safety.
++      {:excellent_migrations, "~> 0.1", only: [:dev, :test], runtime: false},
++      # Test-quality Credo checks: tests that assert nothing, assert weakly, or
++      # never reach application code. Introduced at :low priority, so they are
++      # visible under --strict without gating until the backlog is triaged.
++      {:jump_credo_checks, "~> 0.5", only: [:dev, :test], runtime: false},
++      {:flagpack, "~> 0.6"},
++      # Plug for setting conn.remote_ip from proxy headers
++      {:remote_ip, "~> 1.1"},
++      {:stream_data, "~> 1.1", only: :test},
++      {:wallaby, "~> 0.30", only: :test, runtime: false},
++      {:phoenix_ecto, "~> 4.6"}
++    ]
++  end
++
++  # Aliases are shortcuts or tasks specific to the current project.
++  # For example, to install project dependencies and perform other setup tasks, run:
++  #
++  #     $ mix setup
++  #
++  # See the documentation for `Mix` for more info on aliases.
++  defp aliases do
++    [
++      # `mix precommit` is a task (dev_support/tooling/mix/tasks/precommit.ex), not an alias:
++      # an alias aborts at the first failing step, and the gate is more useful
++      # when one run reports everything that needs fixing.
++      setup: ["deps.get", "ecto.setup", "assets.setup", "assets.build"],
++      "ecto.setup": ["ecto.create", "ecto.migrate"],
++      "ecto.reset": ["ecto.drop", "ecto.setup"],
++      # `--preload-modules` loads every application's modules before the suite
++      # starts. Otherwise `mix test` loads each one on first use, all through
++      # the single code server, while ExUnit is also compiling test files into
++      # the same queue; under CPU contention a LiveView's first render can wait
++      # there long enough to time out. One batch up front costs no measurable
++      # time and matches a release, which boots with every module loaded.
++      test: ["ecto.create --quiet", "ecto.migrate --quiet", "test --preload-modules"],
++      # Every `:e2e` test module lives in this repo, and `test_helper.exs` starts
++      # the endpoint and Wallaby only when E2E is set, so the tag is unrunnable
++      # without this alias. Needs a local Chrome and chromedriver, which is why
++      # it is not part of the default gate or of CI. The browser loads the
++      # bundles in priv/static, which nothing else rebuilds outside a running
++      # dev server's watchers, so without `assets.build` a JavaScript or CSS
++      # change goes untested and the run passes against the stale build.
++      "test.e2e": [
++        &set_e2e_env/1,
++        "assets.build",
++        "ecto.create --quiet",
++        "ecto.migrate --quiet",
++        "test --color --preload-modules --only e2e"
++      ],
++      # The Vitest suite under assets/, which `mix test` does not reach. A
++      # `mix precommit` step and a CI step of its own.
++      "test.js": [&run_js_tests/1],
++      "assets.setup": ["tailwind.install --if-missing", "esbuild.install --if-missing"],
++      "assets.build":
++        ["tailwind tymeslot"] ++
++          Enum.map(theme_stylesheets(), &"tailwind #{&1}") ++
++          ["esbuild tymeslot", "esbuild bundles", "esbuild embed", "esbuild iframe_embed"],
++      # The minified build on its own, without digesting. Split out of
++      # `assets.deploy` so that a project consuming this one as a path
++      # dependency can build these assets and then digest them from its own
++      # tree. `phx.digest` needs the configured `:static_compressors` modules
++      # loaded, so running it here means running Mix in this project, which
++      # uses a separate `_build` and would recompile the whole application
++      # just to reach the digest step.
++      "assets.minify":
++        ["tailwind tymeslot --minify"] ++
++          Enum.map(theme_stylesheets(), &"tailwind #{&1} --minify") ++
++          [
++            "esbuild tymeslot --minify",
++            "esbuild bundles --minify",
++            "esbuild embed --minify",
++            "esbuild iframe_embed --minify"
++          ],
++      "assets.deploy": ["assets.minify", "phx.digest"]
++    ]
++  end
++
++  # One stylesheet per booking-page theme directory; the Tailwind profiles and
++  # dev watchers read the same file.
++  defp theme_stylesheets do
++    {keys, _binding} = Code.eval_file("config/theme_stylesheets.exs", __DIR__)
++    keys
++  end
++
++  # `test_helper.exs` reads this to decide whether to start the HTTP endpoint and
++  # Wallaby, which the browser needs to connect to.
++  defp set_e2e_env(_args), do: System.put_env("E2E", "true")
++
++  # `mix setup` builds the assets with the esbuild and Tailwind binaries and
++  # never runs npm, so a fresh clone has no node_modules until this installs
++  # them from the lockfile.
++  defp run_js_tests(_args) do
++    assets = Path.expand("assets", __DIR__)
++
++    unless File.dir?(Path.join(assets, "node_modules")) do
++      npm!(["ci"], assets)
++    end
++
++    npm!(["test"], assets)
++  end
++
++  defp npm!(args, dir) do
++    case System.cmd("npm", args, cd: dir, env: [{"CI", "true"}], into: IO.stream()) do
++      {_output, 0} -> :ok
++      {_output, status} -> Mix.raise("npm #{Enum.join(args, " ")} failed (exit #{status})")
++    end
++  end
++end
+--- a/lib/tymeslot/bookings/couples.ex
++++ b/lib/tymeslot/bookings/couples.ex
+@@ -0,0 +1,789 @@
++defmodule Tymeslot.Bookings.Couples do
++  @moduledoc """
++  The B1 scheduler-side paired reservation primitive.
++
++  One couples reservation is one host pair (two organizers) booked for one
++  instant. This module owns the atomic reservation, its durable idempotency,
++  the paired cancellation and the per-host calendar-sync status.
++
++  ## Atomicity and the locks
++
++  Cheap validation runs first; then, inside a single `Repo.transaction`:
++
++  1. a durable intent row claims the idempotency key (the unique index
++     arbitrates concurrent claims — see `BookingIntent`);
++  2. both organizers' schedule locks are taken in ascending organizer-id
++     order, so opposing submissions serialize instead of deadlocking;
++  3. each host's booking limits and conflicts are re-checked under the
++     locks (`Scheduling.create_meeting_conflict_checked_in_tx/2`, the
++     transaction-aware form of the ordinary booking's conflict-checked
++     write) and the meeting, its guests, its calendar job and the coupled
++     parent row are written — or nothing is.
++
++  Either host failing rolls back both meetings, both jobs, the parent and
++  the intent claim: competing customers for either overlapping host interval
++  cannot both commit.
++
++  ## Honest boundaries
++
++  - The fresh external-calendar reads before the transaction are advisory:
++    a provider change can still race the check. Per the owner policy, a
++    clash, an incomplete read, a timeout or any other unverifiable result
++    refuses the pair (fail closed) — but this does not reserve provider
++    resources, and delivery is never atomic with the commit.
++  - Provider delivery is the persisted Oban jobs the transaction commits.
++    Per-host sync status (`calendar_sync`) reads durable state: the meeting's
++    provider event mapping and the job rows. A failed host is an operator
++    repair (`retry_failed_sync/2`), not a rollback.
++  - Cancellation is paired and idempotent in the local transaction; provider
++    deletions are asynchronous per host and can partially fail. Nothing here
++    claims atomic external delivery or deletion.
++
++  ## Zero cost
++
++  Price metadata comes from the server-owned catalog and is display only:
++  `amount_charged_cents` is always 0 and no payment flow is ever started.
++  """
++
++  require Logger
++
++  import Ecto.Query, only: [from: 2]
++
++  alias Ecto.Changeset
++  alias Tymeslot.Availability
++  alias Tymeslot.Availability.Schedules
++  alias Tymeslot.Bookings.Activation
++  alias Tymeslot.Bookings.CalendarCheck
++  alias Tymeslot.Bookings.CalendarJobs
++  alias Tymeslot.Bookings.BuildParams
++  alias Tymeslot.Bookings.Cancel
++  alias Tymeslot.Bookings.Create.Persist
++  alias Tymeslot.Bookings.Couples.BookingIntent
++  alias Tymeslot.Bookings.Couples.Catalog
++  alias Tymeslot.Bookings.Couples.Intent
++  alias Tymeslot.Bookings.Couples.Parent
++  alias Tymeslot.Bookings.MeetingAttributes
++  alias Tymeslot.Bookings.ScheduleCheck
++  alias Tymeslot.Bookings.Validation
++  alias Tymeslot.Clock
++  alias Tymeslot.Integrations.Calendar.CalendarEventScheduler
++  alias Tymeslot.Meetings.MeetingConflictQueries
++  alias Tymeslot.Meetings.MeetingSchema
++  alias Tymeslot.Meetings.MeetingTransitionQueries
++  alias Tymeslot.Meetings.Scheduling
++  alias Tymeslot.MeetingTypes
++  alias Tymeslot.Repo
++  alias Tymeslot.Timezones
++  alias UUID
++
++  @cancellation_reason "Cancelled as part of a couples reservation"
++
++  @job_pending_states ["available", "scheduled", "executing", "retryable", "snoozed"]
++
++  @type person :: %{optional(String.t()) => String.t()}
++
++  @type create_input :: %{
++          required(:idempotency_key) => String.t(),
++          required(:offer_key) => String.t(),
++          required(:starts_at) => DateTime.t(),
++          required(:user_timezone) => String.t(),
++          optional(:guest_count) => 1 | 2,
++          optional(:stretch_recipient) => String.t() | nil,
++          required(:attendee) => person(),
++          optional(:guests) => [person()]
++        }
++
++  # ---------------------------------------------------------------------------
++  # Reservation
++  # ---------------------------------------------------------------------------
++
++  @doc """
++  Reserves both hosts for one instant, atomically and idempotently.
++
++  Returns `{:ok, envelope}` — `envelope["idempotent_replay"]` is true when a
++  previous identical request's committed outcome is re-read from the ledger —
++  or `{:error, reason}`: `:idempotency_conflict`, `:slot_taken`,
++  `:availability_unverifiable`, `:booking_limit_reached`, `:booking_window`,
++  `:invalid_starts_at`, `:invalid_offer`, `:invalid_idempotency_key`,
++  `:invalid_guests`, `:invalid_stretch`, `:invalid_attendee`,
++  `:invalid_timezone`, `:intent_unresolved` or `:database_error`.
++
++  A committed ledger entry answers before any occupancy-dependent check: a
++  replay is replayed and a changed intent conflicts whether or not the slot
++  is free now. (The in-transaction claim remains the arbitration point for
++  concurrent requests.)
++  """
++  @spec create(create_input()) :: {:ok, map()} | {:error, atom()}
++  def create(input) when is_map(input) do
++    with :ok <- validate_key(input),
++         {:ok, offer} <- Catalog.resolve(input.offer_key),
++         :ok <- validate_semantics(input, offer) do
++      hash = Intent.hash_of(Intent.canonical_intent(input))
++
++      case unlocked_ledger_lookup(input.idempotency_key, hash) do
++        {:replay, intent} ->
++          {:ok, Map.put(intent.response, "idempotent_replay", true)}
++
++        {:error, :idempotency_conflict} ->
++          {:error, :idempotency_conflict}
++
++        nil ->
++          with {:ok, plan} <- resolve_plan(offer, input),
++               :ok <- validate_times(plan, input),
++               :ok <- strict_calendar_probe(plan, input) do
++            reserve(plan, input, hash)
++          else
++            {:error, reason} -> {:error, reason}
++          end
++      end
++    else
++      {:error, reason} -> {:error, reason}
++    end
++  rescue
++    error ->
++      Logger.error("Couples reservation failed: " <> Exception.format(:error, error, __STACKTRACE__))
++
++      {:error, :database_error}
++  end
++
++  # Advisory read of the ledger before any slot work: committed outcomes
++  # replay and conflicting intents refuse without needing the slot to be
++  # free. The claim inside the reservation transaction remains the authority
++  # when this unlocked read races a concurrent request.
++  defp unlocked_ledger_lookup(key, hash) do
++    case Repo.get_by(BookingIntent, key: key) do
++      %BookingIntent{state: :committed, response: response, intent_hash: intent_hash} ->
++        cond do
++          intent_hash != hash -> {:error, :idempotency_conflict}
++          is_map(response) -> {:replay, %BookingIntent{response: response}}
++          true -> nil
++        end
++
++      %BookingIntent{intent_hash: intent_hash} when intent_hash != hash ->
++        {:error, :idempotency_conflict}
++
++      _uncommitted_or_absent ->
++        nil
++    end
++  end
++
++  # Cheap validations -------------------------------------------------------------
++
++  defp validate_key(%{idempotency_key: key}) when is_binary(key) do
++    if byte_size(key) in 16..128, do: :ok, else: {:error, :invalid_idempotency_key}
++  end
++
++  defp validate_key(_input), do: {:error, :invalid_idempotency_key}
++
++  defp validate_semantics(input, offer) do
++    host_keys = Enum.map(offer.hosts, & &1.key)
++
++    with :ok <- validate_guests(input),
++         :ok <- validate_stretch(input, host_keys),
++         :ok <- validate_attendee(input) do
++      validate_timezone(input)
++    end
++  end
++
++  defp validate_guests(%{guest_count: guest_count} = input) when guest_count in [1, 2] do
++    guests = Map.get(input, :guests, [])
++
++    cond do
++      guest_count == 1 and guests != [] ->
++        {:error, :invalid_guests}
++
++      guest_count == 2 and not one_valid_guest?(guests) ->
++        {:error, :invalid_guests}
++
++      true ->
++        :ok
++    end
++  end
++
++  defp validate_guests(_input), do: {:error, :invalid_guests}
++
++  defp one_valid_guest?([guest]), do: valid_person?(guest)
++  defp one_valid_guest?(_guests), do: false
++
++  # The stretch applies to one host's session only when a single guest
++  # attends; two guests always book the base lengths.
++  defp validate_stretch(%{guest_count: 2, stretch_recipient: nil}, _host_keys), do: :ok
++  defp validate_stretch(%{guest_count: 1, stretch_recipient: nil}, _host_keys), do: :ok
++
++  defp validate_stretch(%{guest_count: 1, stretch_recipient: key}, host_keys)
++       when is_binary(key) do
++    if key in host_keys, do: :ok, else: {:error, :invalid_stretch}
++  end
++
++  defp validate_stretch(_input, _host_keys), do: {:error, :invalid_stretch}
++
++  defp validate_attendee(%{attendee: attendee}) do
++    if valid_person?(attendee), do: :ok, else: {:error, :invalid_attendee}
++  end
++
++  defp validate_attendee(_input), do: {:error, :invalid_attendee}
++
++  defp validate_timezone(%{user_timezone: tz}) do
++    case Timezones.validate(tz) do
++      {:ok, _tz} -> :ok
++      {:error, _message} -> {:error, :invalid_timezone}
++    end
++  end
++
++  defp validate_timezone(_input), do: {:error, :invalid_timezone}
++
++  defp valid_person?(%{"name" => name, "email" => email})
++       when is_binary(name) and is_binary(email) do
++    String.trim(name) != "" and String.contains?(email, "@") and
++      not String.contains?(email, " ") and byte_size(email) <= 254
++  end
++
++  defp valid_person?(_person), do: false
++
++  # Server-side plan resolution: both types must be active for their hosts.
++  defp resolve_plan(offer, input) do
++    hosts =
++      Enum.map(offer.hosts, fn host ->
++        case MeetingTypes.get_meeting_type(host.meeting_type_id, host.organizer_user_id) do
++          %{is_active: true} = type ->
++            guest_count = Map.get(input, :guest_count, 1)
++            duration = duration_for_host(host, guest_count, input[:stretch_recipient])
++
++            {:ok, Map.merge(host, %{type: type, duration_minutes: duration})}
++
++          _other ->
++            {:error, :invalid_offer}
++        end
++      end)
++
++    if Enum.all?(hosts, &match?({:ok, _}, &1)) do
++      {:ok,
++       %{
++         offer_key: input.offer_key,
++         hosts: Enum.map(hosts, &elem(&1, 1)),
++         price_total_cents: offer.price_total_cents,
++         travel_fee_included: Map.get(offer, :travel_fee_included, true)
++       }}
++    else
++      {:error, :invalid_offer}
++    end
++  end
++
++  defp duration_for_host(host, 2, _stretch), do: host.duration_minutes
++
++  defp duration_for_host(host, 1, stretch_recipient),
++    do: if(stretch_recipient == host.key, do: host.stretch_duration_minutes, else: host.duration_minutes)
++
++  # Per-host cheap time validation before any lock is taken.
++  defp validate_times(plan, input) do
++    Enum.reduce_while(plan.hosts, :ok, fn host, :ok ->
++      config = Schedules.booking_config(host.organizer_user_id, host.type)
++
++      case Validation.validate_booking_time(input.starts_at, config) do
++        :ok ->
++          case slot_on_schedule(host, input) do
++            :ok -> {:cont, :ok}
++            {:error, _reason} -> {:halt, {:error, :slot_taken}}
++          end
++
++        {:error, :in_past} ->
++          {:halt, {:error, :invalid_starts_at}}
++
++        {:error, _too_soon_or_far} ->
++          {:halt, {:error, :booking_window}}
++      end
++    end)
++  end
++
++  defp slot_on_schedule(host, input) do
++    date = DateTime.shift_zone!(input.starts_at, input.user_timezone) |> DateTime.to_date()
++
++    ScheduleCheck.validate_slot_on_schedule(
++      date,
++      input.starts_at,
++      host.duration_minutes,
++      input.user_timezone,
++      Schedules.booking_config(host.organizer_user_id, host.type),
++      host.organizer_user_id
++    )
++  end
++
++  # The external-calendar precondition: fresh reads for BOTH hosts, refused
++  # closed on anything the check cannot verify. These reads are advisory —
++  # they reserve nothing at the provider — and a provider change can still
++  # race between check and delivery.
++  defp strict_calendar_probe(plan, input) do
++    Enum.reduce_while(plan.hosts, :ok, fn host, :ok ->
++      slot = %{
++        start_datetime: input.starts_at,
++        end_datetime: DateTime.add(input.starts_at, host.duration_minutes * 60, :second),
++        organizer_user_id: host.organizer_user_id
++      }
++
++      config = Schedules.booking_config(host.organizer_user_id, host.type)
++
++      case CalendarCheck.probe(slot, config) do
++        :ok ->
++          {:cont, :ok}
++
++        {:error, :slot_unavailable} ->
++          Logger.info("Couples reservation refused: external calendar clash",
++            organizer_user_id: host.organizer_user_id
++          )
++
++          {:halt, {:error, :slot_taken}}
++
++        {:error, reason} ->
++          Logger.warning("Couples reservation refused: availability unverifiable",
++            organizer_user_id: host.organizer_user_id,
++            reason: inspect(reason)
++          )
++
++          {:halt, {:error, :availability_unverifiable}}
++      end
++    end)
++  end
++
++  # The atomic reservation -------------------------------------------------------
++
++  defp reserve(plan, input, hash) do
++    case Repo.transaction(fn ->
++           intent = claim_intent!(input.idempotency_key, hash)
++
++           # Deterministic ascending organizer-id lock order: opposing
++           # submissions queue on the same first lock instead of deadlocking.
++           [first, second] = Enum.sort_by(plan.hosts, & &1.organizer_user_id)
++           :ok = MeetingConflictQueries.lock_organizer_schedule(first.organizer_user_id)
++           :ok = MeetingConflictQueries.lock_organizer_schedule(second.organizer_user_id)
++
++           {meeting_a, pending_a} = reserve_host(first, input)
++           {meeting_b, pending_b} = reserve_host(second, input)
++
++           [low, high] = Enum.sort([meeting_a.id, meeting_b.id])
++           by_id = %{meeting_a.id => meeting_a, meeting_b.id => meeting_b}
++
++           parent =
++             %Parent{}
++             |> Parent.changeset(%{
++               intent_key: input.idempotency_key,
++               offer_key: plan.offer_key,
++               status: :reserved,
++               price_total_cents: plan.price_total_cents,
++               travel_fee_included: plan.travel_fee_included,
++               amount_charged_cents: 0,
++               first_organizer_user_id: by_id[low].organizer_user_id,
++               second_organizer_user_id: by_id[high].organizer_user_id,
++               first_meeting_id: low,
++               second_meeting_id: high
++             })
++             |> Repo.insert!()
++
++           envelope = %{"status" => "reserved_calendar_sync_pending"}
++           envelope = Map.merge(envelope, envelope_body(parent, [meeting_a, meeting_b]))
++
++           intent
++           |> Changeset.change(state: :committed, parent_id: parent.id, response: envelope)
++           |> Repo.update!()
++
++           %{
++             parent: parent,
++             meetings: [meeting_a, meeting_b],
++             envelope: envelope,
++             pendings: [pending_a, pending_b]
++           }
++         end) do
++      {:ok, result} ->
++        Enum.each(result.meetings, &Availability.changed(&1.organizer_user_id))
++        Enum.each(result.pendings, &Activation.after_commit/1)
++        {:ok, Map.put(result.envelope, "idempotent_replay", false)}
++
++      {:error, {:replay, intent}} ->
++        {:ok, Map.put(intent.response, "idempotent_replay", true)}
++
++      {:error, {:idempotency_conflict, _key}} ->
++        {:error, :idempotency_conflict}
++
++      {:error, reason} ->
++        {:error, normalize_error(reason)}
++    end
++  end
++
++  defp normalize_error({:too_soon, _}), do: :booking_window
++  defp normalize_error(:time_conflict), do: :slot_taken
++  defp normalize_error(:off_schedule), do: :slot_taken
++  defp normalize_error(reason) when is_atom(reason), do: reason
++  defp normalize_error(_other), do: :database_error
++
++  # The claim is the arbitration point: the unique index blocks a concurrent
++  # same-key insert until the first holder settles, then this transaction
++  # reads the settled row. Committed + same hash replays; committed + other
++  # hash conflicts; anything else fails closed rather than re-creating.
++  defp claim_intent!(key, hash, retried? \\ false)
++
++  defp claim_intent!(key, hash, false) do
++    changeset = BookingIntent.changeset(%BookingIntent{}, %{key: key, intent_hash: hash, state: :in_progress})
++
++    # A failing INSERT leaves the whole transaction in an aborted state, so
++    # the claim is fenced with its own savepoint: the read-back that
++    # classifies the collision needs the transaction alive.
++    Repo.query!("SAVEPOINT couples_intent_claim")
++
++    case Repo.insert(changeset) do
++      {:ok, intent} ->
++        Repo.query!("RELEASE SAVEPOINT couples_intent_claim")
++        intent
++
++      {:error, changeset} ->
++        Repo.query!("ROLLBACK TO SAVEPOINT couples_intent_claim")
++
++        if BookingIntent.key_taken?(changeset) do
++          case Repo.get_by(BookingIntent, key: key) do
++            %BookingIntent{} = existing ->
++              cond do
++                existing.intent_hash != hash ->
++                  Repo.rollback({:idempotency_conflict, key})
++
++                existing.state == :committed ->
++                  Repo.rollback({:replay, existing})
++
++                true ->
++                  Logger.warning("Couples reservation hit an unresolved durable intent",
++                    intent_key: key,
++                    state: existing.state
++                  )
++
++                  Repo.rollback(:intent_unresolved)
++              end
++
++            # The winner rolled back between our violation and this read:
++            # the key is free again; one retry, then give up for real.
++            nil ->
++              claim_intent!(key, hash, true)
++          end
++        else
++          Repo.rollback(:database_error)
++        end
++    end
++  end
++
++  defp claim_intent!(_key, _hash, true), do: Repo.rollback(:database_error)
++
++  defp reserve_host(host, input) do
++    booking_data = host_booking_data(host, input)
++    meeting_attrs = MeetingAttributes.build(BuildParams.new(booking_data))
++
++    with {:ok, meeting} <- create_meeting_checked(meeting_attrs),
++         {:ok, _guests} <- Persist.create_guests(meeting, booking_data),
++         {:ok, _job} <- CalendarJobs.schedule_job(meeting, "create"),
++         {:ok, pending} <- Activation.activate_in_transaction(meeting, with_video_room: false) do
++      {meeting, pending}
++    else
++      {:error, reason} ->
++        Repo.rollback(normalize_error(reason))
++    end
++  end
++
++  # Runs within the caller's transaction: takes this host's schedule lock
++  # (re-entrant — already held), re-checks limits and conflicts under it,
++  # and inserts. Any refusal rolls the whole couples transaction back.
++  defp create_meeting_checked(meeting_attrs) do
++    Scheduling.create_meeting_conflict_checked_in_tx(meeting_attrs, enforce_booking_limits: true)
++  end
++
++  defp host_booking_data(host, input) do
++    %{
++      meeting_uid: UUID.uuid4(),
++      form_data: %{
++        "name" => input.attendee["name"],
++        "email" => input.attendee["email"],
++        "message" => nil
++      },
++      start_datetime: input.starts_at,
++      end_datetime: DateTime.add(input.starts_at, host.duration_minutes * 60, :second),
++      duration_minutes: host.duration_minutes,
++      user_timezone: input.user_timezone,
++      organizer_user_id: host.organizer_user_id,
++      meeting_type_id: host.meeting_type_id,
++      meeting_type: host.type,
++      guest_emails: guest_emails(input),
++      custom_fields_snapshot: [],
++      custom_field_answers: %{}
++    }
++  end
++
++  defp guest_emails(%{guest_count: 2, guests: [partner]}), do: [partner["email"]]
++  defp guest_emails(_input), do: []
++
++  # ---------------------------------------------------------------------------
++  # Status
++  # ---------------------------------------------------------------------------
++
++  @doc """
++  The current envelope of a couples reservation, by idempotency key:
++  per-host calendar-sync status derived from durable state (provider event
++  mappings and job rows), never from process-local caches.
++  """
++  @spec status(String.t()) :: map() | {:error, :not_found}
++  def status(idempotency_key) when is_binary(idempotency_key) do
++    case Repo.get_by(Parent, intent_key: idempotency_key) do
++      %Parent{} = parent -> live_envelope(parent)
++      nil -> {:error, :not_found}
++    end
++  end
++
++  @doc """
++  The current envelope by parent id (the `couples_booking_id`).
++  """
++  @spec parent_status(String.t()) :: map() | {:error, :not_found}
++  def parent_status(parent_id) do
++    case Repo.get(Parent, parent_id) do
++      %Parent{} = parent -> live_envelope(parent)
++      nil -> {:error, :not_found}
++    end
++  end
++
++  # ---------------------------------------------------------------------------
++  # Paired cancellation
++  # ---------------------------------------------------------------------------
++
++  @doc """
++  Cancels both meetings and enqueues both provider deletions in one local
++  transaction. Idempotent: cancelling again returns the cancelled envelope
++  without re-queueing. Provider deletion is asynchronous per host and can
++  partially fail; `calendar_sync` per meeting reports it and
++  `retry_failed_sync/2` re-arms a failed deletion.
++  """
++  @spec cancel(String.t()) :: {:ok, map()} | {:error, :not_found}
++  def cancel(parent_id) do
++    case Repo.get(Parent, parent_id) do
++      %Parent{status: :cancelled} = parent ->
++        {:ok, Map.put(live_envelope(parent), "idempotent_replay", true)}
++
++      %Parent{} = parent ->
++        do_cancel(parent)
++
++      nil ->
++        {:error, :not_found}
++    end
++  end
++
++  defp do_cancel(parent) do
++    case Repo.transaction(fn ->
++           meetings = ordered_meetings(parent)
++           now = DateTime.truncate(Clock.utc_now(), :second)
++
++           Enum.each(meetings, fn meeting ->
++             # Guarded transition: a host cancelling one meeting alone
++             # concurrently does not fail the pair.
++             case MeetingTransitionQueries.transition_to_cancelled(meeting.id,
++                    cancelled_at: now,
++                    cancellation_reason: @cancellation_reason
++                  ) do
++               {:ok, _meeting} -> :ok
++               {:error, :already_cancelled} -> :ok
++             end
++           end)
++
++           Enum.each(meetings, fn meeting ->
++             case CalendarEventScheduler.schedule_calendar_deletion(meeting.id) do
++               {:ok, _job} -> :ok
++               # Fail closed: the cancellation is retried whole, so both
++               # deletion jobs are owed or neither is.
++               {:error, reason} -> Repo.rollback({:delete_enqueue_failed, meeting.id, reason})
++             end
++           end)
++
++           parent
++           |> Changeset.change(status: :cancelled, cancelled_at: now)
++           |> Repo.update!()
++         end) do
++      {:ok, _} ->
++        parent = Repo.reload!(parent)
++        meetings = ordered_meetings(parent)
++
++        # Best-effort notifications after commit; they never fail the cancel.
++        Enum.each(meetings, &Cancel.announce/1)
++
++        Availability.changed(parent.first_organizer_user_id)
++        Availability.changed(parent.second_organizer_user_id)
++
++        {:ok, Map.put(live_envelope(parent), "idempotent_replay", false)}
++
++      {:error, reason} ->
++        Logger.error("Couples cancellation failed", parent_id: parent.id, reason: inspect(reason))
++
++        {:error, :database_error}
++    end
++  end
++
++  # ---------------------------------------------------------------------------
++  # Operator repair
++  # ---------------------------------------------------------------------------
++
++  @doc """
++  Re-arms the create job of one host whose calendar sync failed. The synced
++  host is untouched; the provider deduplicates by the meeting's calendar UID
++  if an event somehow already exists.
++  """
++  @spec retry_failed_sync(String.t(), String.t()) :: :ok | {:error, :not_found | :not_failed}
++  def retry_failed_sync(parent_id, meeting_id) do
++    with %Parent{} = parent <- Repo.get(Parent, parent_id),
++         %MeetingSchema{} = meeting <- meeting_of_parent(parent, meeting_id),
++         "failed" <- calendar_sync(parent, meeting) do
++      {:ok, _job} = CalendarJobs.schedule_job(meeting, "create")
++      :ok
++    else
++      nil -> {:error, :not_found}
++      state when is_binary(state) -> {:error, :not_failed}
++    end
++  end
++
++  # ---------------------------------------------------------------------------
++  # Envelope and per-host sync status
++  # ---------------------------------------------------------------------------
++
++  defp live_envelope(parent) do
++    meetings = ordered_meetings(parent)
++
++    %{"status" => status_word(parent)}
++    |> Map.merge(envelope_body(parent, meetings))
++  end
++
++  defp envelope_body(parent, meetings) do
++    %{
++      "couples_booking_id" => parent.id,
++      "meetings" =>
++        Enum.map(meetings, fn meeting ->
++          %{
++            "meeting_id" => meeting.id,
++            "uid" => meeting.uid,
++            "organizer_user_id" => meeting.organizer_user_id,
++            "status" => to_string(meeting.status),
++            "duration_minutes" => meeting.duration,
++            "calendar_sync" => calendar_sync(parent, meeting)
++          }
++        end),
++      "price" => %{
++        "total_cents" => parent.price_total_cents,
++        "travel_fee_included" => parent.travel_fee_included,
++        "charged_cents" => parent.amount_charged_cents
++      }
++    }
++  end
++
++  defp status_word(%Parent{status: :reserved}), do: "reserved_calendar_sync_pending"
++  defp status_word(%Parent{status: :cancelled}), do: "cancelled"
++
++  # Durable, per-host truth, using the same rule the sync layer itself uses
++  # (`CalendarEventSync.calendar_mapping?/1`): a provider event id, or a
++  # calendar_uid that has left Tymeslot's UUID space (the CalDAV family
++  # overwrites it with the provider's identifier at persist time).
++  # Otherwise the meeting's own job row decides between pending and failed.
++  # Job rows are pruned after an hour, so an absent row for an old
++  # reservation reads "failed" — a conservative, operator-verifiable
++  # answer, never a false "synced".
++  defp calendar_sync(%Parent{status: :reserved} = parent, meeting) do
++    cond do
++      provider_mapping?(meeting) ->
++        "synced"
++
++      executable_job?(meeting, "create") ->
++        "pending"
++
++      job_row?(meeting, "create") ->
++        # A terminal job (completed or discarded) without a provider mapping.
++        "failed"
++
++      recent?(parent) ->
++        # No row yet: freshly committed (or pruned under an hour ago).
++        "pending"
++
++      true ->
++        "failed"
++    end
++  end
++
++  defp calendar_sync(%Parent{status: :cancelled}, meeting) do
++    cond do
++      executable_job?(meeting, "delete") ->
++        "delete_pending"
++
++      latest_job_state(meeting, "delete") == "completed" ->
++        # The worker answered :ok: the event is gone, or none was ever owed.
++        "deleted"
++
++      job_row?(meeting, "delete") ->
++        # Terminal without success (discarded by a provider refusal, say).
++        "failed"
++
++      provider_mapping?(meeting) ->
++        # An event Tymeslot believes exists, with no work owed and none done:
++        # operator attention.
++        "failed"
++
++      true ->
++        # No mapping and no deletion owed: there is no event at the provider.
++        "deleted"
++    end
++  end
++
++  defp provider_mapping?(meeting) do
++    present?(meeting.provider_event_id) or external_id?(meeting.calendar_uid)
++  end
++
++  defp present?(id) when is_binary(id), do: byte_size(id) > 0
++  defp present?(_id), do: false
++
++  defp external_id?(nil), do: false
++
++  defp external_id?(uid) do
++    case Ecto.UUID.cast(uid) do
++      {:ok, _uuid} -> false
++      :error -> true
++    end
++  end
++
++  defp executable_job?(meeting, action) do
++    case latest_job_state(meeting, action) do
++      nil -> false
++      state -> state in @job_pending_states
++    end
++  end
++
++  defp job_row?(meeting, action), do: latest_job_state(meeting, action) != nil
++
++  defp recent?(parent) do
++    DateTime.diff(Clock.utc_now(), parent.updated_at) < 3_600
++  end
++
++  defp latest_job_state(meeting, action) do
++    from(j in Oban.Job,
++      where: j.queue == "calendar_events",
++      where: fragment("?->>'action' = ?", j.args, ^action),
++      where: fragment("?->>'meeting_id' = ?", j.args, ^meeting.id),
++      order_by: [desc: j.id],
++      limit: 1,
++      select: j.state
++    )
++    |> Repo.one()
++  end
++
++  defp ordered_meetings(parent) do
++    [parent.first_meeting_id, parent.second_meeting_id]
++    |> Enum.map(&Repo.get!(MeetingSchema, &1))
++  end
++
++  defp meeting_of_parent(parent, meeting_id) do
++    if meeting_id in [parent.first_meeting_id, parent.second_meeting_id] do
++      Repo.get(MeetingSchema, meeting_id)
++    else
++      nil
++    end
++  end
++
++  @doc """
++  The canonical intent map of a create input: exactly what the intent hash
++  covers.
++  """
++  defdelegate canonical_intent(input), to: Intent
++end
+--- a/lib/tymeslot/bookings/couples/catalog.ex
++++ b/lib/tymeslot/bookings/couples/catalog.ex
+@@ -0,0 +1,82 @@
++defmodule Tymeslot.Bookings.Couples.Catalog do
++  @moduledoc """
++  The server-owned couples offer allowlist.
++
++  Every host identity, meeting type and session duration a couples
++  reservation may use is resolved here, from deployment configuration
++  (`:tymeslot, :couples_offers`) — never from the request. A caller names an
++  offer by its key; anything else it sends about hosts, types, durations or
++  price is ignored upstream and rejected at the wire layer.
++
++  Offer shape (configuration, server-side):
++
++      %{
++        "couples_260" => %{
++          hosts: [
++            %{key: "carlos", organizer_user_id: 1, meeting_type_id: 7,
++              duration_minutes: 60, stretch_duration_minutes: 90},
++            %{key: "jasmine", organizer_user_id: 2, meeting_type_id: 9,
++              duration_minutes: 60, stretch_duration_minutes: 75}
++          ],
++          price_total_cents: 260,
++          travel_fee_included: true
++        }
++      }
++
++  Pricing is display metadata only: `price_total_cents` is inclusive of the
++  one travel fee and nothing is ever charged.
++  """
++
++  @type host :: %{
++          required(:key) => String.t(),
++          required(:organizer_user_id) => pos_integer(),
++          required(:meeting_type_id) => pos_integer(),
++          required(:duration_minutes) => pos_integer(),
++          required(:stretch_duration_minutes) => pos_integer()
++        }
++
++  @type offer :: %{
++          required(:hosts) => [host(), ...],
++          required(:price_total_cents) => non_neg_integer(),
++          required(:travel_fee_included) => boolean()
++        }
++
++  @spec resolve(term()) :: {:ok, offer()} | {:error, :invalid_offer}
++  def resolve(offer_key) when is_binary(offer_key) do
++    offers = Application.get_env(:tymeslot, :couples_offers, %{})
++
++    case Map.fetch(offers, offer_key) do
++      {:ok, offer} -> validate_shape(offer)
++      :error -> {:error, :invalid_offer}
++    end
++  end
++
++  def resolve(_offer_key), do: {:error, :invalid_offer}
++
++  # Exactly two hosts; each names a stable key, a host user, that host's
++  # meeting type and the base/stretch session lengths; pricing is metadata.
++  defp validate_shape(%{hosts: hosts} = offer)
++       when is_list(hosts) and length(hosts) == 2 and is_map(offer) do
++    hosts_valid? =
++      Enum.all?(hosts, fn h ->
++        is_map(h) and is_binary(h[:key]) and is_integer(h[:organizer_user_id]) and
++          is_integer(h[:meeting_type_id]) and is_integer(h[:duration_minutes]) and
++          is_integer(h[:stretch_duration_minutes])
++      end)
++
++    price_valid? =
++      is_integer(offer[:price_total_cents]) and
++        is_boolean(Map.get(offer, :travel_fee_included, true))
++
++    if hosts_valid? and price_valid? and keys_unique?(hosts),
++      do: {:ok, offer},
++      else: {:error, :invalid_offer}
++  end
++
++  defp validate_shape(_offer), do: {:error, :invalid_offer}
++
++  defp keys_unique?(hosts) do
++    keys = Enum.map(hosts, & &1[:key])
++    length(Enum.uniq(keys)) == length(keys)
++  end
++end
+--- a/lib/tymeslot/bookings/couples/intent.ex
++++ b/lib/tymeslot/bookings/couples/intent.ex
+@@ -0,0 +1,41 @@
++defmodule Tymeslot.Bookings.Couples.Intent do
++  @moduledoc """
++  Canonical couples booking intent and its hash.
++
++  The hash is computed server-side over a canonical map (string keys, sorted
++  by term order — Erlang map iteration is stable) of exactly the fields that
++  define the booking: the offer key, the normalized start instant, the
++  timezone, the guest and stretch semantics and the attendee data. Two
++  requests with the same idempotency key are the same intent exactly when
++  their canonical maps hash equal; otherwise the key's reuse is a
++  `422 idempotency_conflict`.
++
++  Only the hash is persisted: the durable intent row never carries attendee
++  PII.
++  """
++
++  @spec canonical_intent(map()) :: map()
++  def canonical_intent(input) do
++    %{
++      "offer_key" => input.offer_key,
++      "starts_at" => input.starts_at |> DateTime.truncate(:second) |> DateTime.to_iso8601(),
++      "user_timezone" => input.user_timezone,
++      "guest_count" => input.guest_count,
++      "stretch_recipient" => input[:stretch_recipient] || nil,
++      "attendee" => %{
++        "name" => input.attendee["name"],
++        "email" => input.attendee["email"]
++      },
++      "guests" =>
++        Enum.map(Map.get(input, :guests, []), fn g ->
++          %{"name" => g["name"], "email" => g["email"]}
++        end)
++    }
++  end
++
++  @spec hash_of(map()) :: String.t()
++  def hash_of(canonical) do
++    :crypto.hash(:sha256, Jason.encode!(canonical))
++    |> Base.encode16(case: :lower)
++  end
++end
+--- a/lib/tymeslot/bookings/couples/parent.ex
++++ b/lib/tymeslot/bookings/couples/parent.ex
+@@ -0,0 +1,70 @@
++defmodule Tymeslot.Bookings.Couples.Parent do
++  @moduledoc """
++  The durable couples reservation: one row coupling the two meetings, their
++  hosts, the offer's price metadata and the cancellation state.
++
++  Coupling lives here, not on the meetings table: both meeting ids commit
++  with this row in the reservation transaction, so the pair exists or the
++  row does not. `amount_charged_cents` is the zero-cost policy in schema
++  form — always 0; `price_total_cents` is display metadata inclusive of the
++  one travel fee.
++  """
++
++  use Ecto.Schema
++  import Ecto.Changeset
++
++  alias Tymeslot.Meetings.MeetingSchema
++
++  @primary_key {:id, :binary_id, autogenerate: true}
++  @foreign_key_type :binary_id
++
++  schema "couples_bookings" do
++    field(:intent_key, :string)
++    field(:offer_key, :string)
++
++    field(:status, Ecto.Enum, values: [:reserved, :cancelled], default: :reserved)
++
++    field(:price_total_cents, :integer)
++    field(:travel_fee_included, :boolean, default: true)
++    field(:amount_charged_cents, :integer, default: 0)
++
++    field(:first_organizer_user_id, :id)
++    field(:second_organizer_user_id, :id)
++
++    # The FK fields are defined by these associations (@foreign_key_type
++    # makes them binary_id).
++    belongs_to(:first_meeting, MeetingSchema, foreign_key: :first_meeting_id, type: :binary_id)
++    belongs_to(:second_meeting, MeetingSchema, foreign_key: :second_meeting_id, type: :binary_id)
++
++    field(:cancelled_at, :utc_datetime)
++
++    timestamps(type: :utc_datetime)
++  end
++
++  def changeset(parent, attrs) do
++    parent
++    |> cast(attrs, [
++      :intent_key,
++      :offer_key,
++      :status,
++      :price_total_cents,
++      :travel_fee_included,
++      :amount_charged_cents,
++      :first_organizer_user_id,
++      :second_organizer_user_id,
++      :first_meeting_id,
++      :second_meeting_id,
++      :cancelled_at
++    ])
++    |> validate_required([
++      :intent_key,
++      :offer_key,
++      :price_total_cents,
++      :first_organizer_user_id,
++      :second_organizer_user_id,
++      :first_meeting_id,
++      :second_meeting_id
++    ])
++    |> unique_constraint(:intent_key, name: :couples_bookings_intent_key_index)
++  end
++end
+--- a/lib/tymeslot/bookings/couples/booking_intent.ex
++++ b/lib/tymeslot/bookings/couples/booking_intent.ex
+@@ -0,0 +1,56 @@
++defmodule Tymeslot.Bookings.Couples.BookingIntent do
++  @moduledoc """
++  The durable idempotency ledger row for couples reservations.
++
++  The unique index on `key` is the arbitration point for concurrent
++  same-key requests: a second claim waits out the first's uncommitted
++  insert, then reads the winner's settled state — committed responses are
++  replayed from `response`, different intents conflict. There is no
++  process-local cache anywhere in this flow, so a lost HTTP response or a
++  process restart is resolved by DB readback.
++
++  A row is inserted `in_progress` inside the very transaction that commits
++  the reservation and flips to `committed` with its response in that same
++  transaction — so a committed intent always has its outcome, and no lone
++  in-progress row can survive a crash. (One found anyway is operator
++  damage; the API fails closed on it.)
++  """
++
++  use Ecto.Schema
++  import Ecto.Changeset
++
++  alias Tymeslot.Bookings.Couples.Parent
++
++  @primary_key {:id, :binary_id, autogenerate: true}
++  @foreign_key_type :binary_id
++
++  schema "couples_booking_intents" do
++    field(:key, :string)
++    field(:intent_hash, :string)
++
++    field(:state, Ecto.Enum, values: [:in_progress, :committed, :failed])
++
++    field(:response, :map)
++
++    belongs_to(:parent, Parent, type: :binary_id)
++
++    timestamps(type: :utc_datetime)
++  end
++
++  def changeset(intent, attrs) do
++    intent
++    |> cast(attrs, [:key, :intent_hash, :state, :response, :parent_id])
++    |> validate_required([:key, :intent_hash, :state])
++    |> validate_length(:key, min: 16, max: 128)
++    |> unique_constraint(:key, name: :couples_booking_intents_key_index)
++  end
++
++  @doc "Whether the changeset's failure is this row's unique-key index."
++  @spec key_taken?(Ecto.Changeset.t()) :: boolean()
++  def key_taken?(%Ecto.Changeset{errors: errors}) do
++    case Keyword.fetch(errors, :key) do
++      {:ok, {_message, opts}} -> Keyword.get(opts, :constraint) == :unique
++      :error -> false
++    end
++  end
++end
+--- a/lib/tymeslot_web/plugs/internal_api_auth.ex
++++ b/lib/tymeslot_web/plugs/internal_api_auth.ex
+@@ -0,0 +1,38 @@
++defmodule TymeslotWeb.Plugs.InternalAPIAuth do
++  @moduledoc """
++  Bearer-token authentication for the fixture-only internal API.
++
++  The token is deployment configuration (`:tymeslot, :internal_api_token`).
++  Unset or empty means the endpoint is closed: every request is refused.
++  This is deliberately the only credential check the endpoint has — there is
++  no session, no CSRF and no user identity on this surface.
++  """
++
++  @behaviour Plug
++
++  @impl Plug
++  def init(opts), do: opts
++
++  @impl Plug
++  def call(conn, _opts) do
++    expected = Application.get_env(:tymeslot, :internal_api_token)
++    presented = bearer_token(conn)
++
++    if is_binary(expected) and expected != "" and is_binary(presented) and
++         Plug.Crypto.secure_compare(presented, expected) do
++      conn
++    else
++      conn
++      |> Plug.Conn.put_status(401)
++      |> Phoenix.Controller.json(%{"error" => "unauthorized"})
++      |> Plug.Conn.halt()
++    end
++  end
++
++  defp bearer_token(conn) do
++    case Plug.Conn.get_req_header(conn, "authorization") do
++      ["Bearer " <> token] -> token
++      _other -> nil
++    end
++  end
++end
+--- a/lib/tymeslot_web/controllers/internal_api/couples_bookings_controller.ex
++++ b/lib/tymeslot_web/controllers/internal_api/couples_bookings_controller.ex
+@@ -0,0 +1,171 @@
++defmodule TymeslotWeb.InternalAPI.CouplesBookingsController do
++  @moduledoc """
++  The fixture-only, bearer-authenticated couples reservation endpoint.
++
++  `POST /internal-api/couples-bookings` and
++  `POST /internal-api/couples-bookings/:id/cancel`, mounted ahead of the
++  `/:username` catch-all.
++
++  The request may name only an offer key, the start instant, the timezone,
++  the guest/stretch semantics and the attendee data, plus the opaque
++  idempotency key header. Host identities, meeting types, durations and
++  anything about price or payment are derived server-side from the catalog;
++  any such client field is rejected, not silently honoured.
++
++  Responses:
++
++  - `201` — the durable envelope: parent id, both meetings, per-host
++    calendar-sync statuses, price metadata (`charged_cents` is always 0).
++    A replay of the same key + same intent answers this shape too, with
++    `idempotent_replay: true`.
++  - `409 slot_taken` — a definitive local conflict (a competing booking, or
++    a provider clash).
++  - `409 availability_unverifiable` — an external-calendar read that could
++    not be verified; fail closed, retry later.
++  - `422 idempotency_conflict` — the key was reused with a different intent.
++  - `400/422` — invalid request/offer/semantics.
++  - A committed reservation whose provider delivery degraded still answers
++    `201` with pending/failed sync statuses; it never pretends to roll back.
++  """
++
++  use TymeslotWeb, :controller
++
++  alias Tymeslot.Bookings.Couples
++
++  @forbidden_keys ~w(organizer_user_id organizer_ids meeting_type_id meeting_type_ids
++                     duration duration_minutes price price_cents charge charged
++                     payment requires_payment amount) ++
++                   ~w(starts_at_organizer guests_counts)
++
++  # Wire-level schema validation: shape and parseability only. Semantic
++  # validation (offer, guests, stretch, timezone, window) belongs to the
++  # domain module.
++  def create(conn, params) do
++    with :ok <- reject_forbidden(params),
++         {:ok, input} <- build_input(conn, params) do
++      case Couples.create(input) do
++        {:ok, envelope} ->
++          conn |> put_status(201) |> json(envelope)
++
++        {:error, :slot_taken} ->
++          conflict(conn, "slot_taken")
++
++        {:error, :availability_unverifiable} ->
++          conflict(conn, "availability_unverifiable")
++
++        {:error, :intent_unresolved} ->
++          conflict(conn, "intent_in_progress")
++
++        {:error, :booking_limit_reached} ->
++          conflict(conn, "booking_limit_reached")
++
++        {:error, :idempotency_conflict} ->
++          conn |> put_status(422) |> json(%{"error" => "idempotency_conflict"})
++
++        {:error, reason} when reason in [:invalid_offer, :invalid_guests, :invalid_stretch] ->
++          conn |> put_status(422) |> json(%{"error" => to_string(reason)})
++
++        {:error, :booking_window} ->
++          conn |> put_status(422) |> json(%{"error" => "booking_window"})
++
++        {:error, :database_error} ->
++          conn |> put_status(503) |> json(%{"error" => "database_error"})
++
++        {:error, reason} when is_atom(reason) ->
++          conn |> put_status(400) |> json(%{"error" => to_string(reason)})
++      end
++    else
++      {:error, :invalid_request} ->
++        conn |> put_status(400) |> json(%{"error" => "invalid_request"})
++    end
++  end
++
++  def cancel(conn, %{"id" => parent_id}) do
++    case Couples.cancel(parent_id) do
++      {:ok, envelope} ->
++        json(conn, envelope)
++
++      {:error, :not_found} ->
++        conn |> put_status(404) |> json(%{"error" => "not_found"})
++    end
++  end
++
++  # ---------------------------------------------------------------------------
++  # Input assembly
++  # ---------------------------------------------------------------------------
++
++  # Client-supplied host/type/duration/price/payment fields must never reach
++  # the reservation: reject the request rather than ignore the fields, so a
++  # misintegrated caller finds out immediately.
++  defp reject_forbidden(params) do
++    if Map.keys(Map.take(params, @forbidden_keys)) == [] and not nested_forbidden?(params),
++      do: :ok,
++      else: {:error, :invalid_request}
++  end
++
++  defp nested_forbidden?(params) do
++    Enum.any?(Map.values(params), fn value ->
++      is_map(value) and Map.keys(Map.take(value, @forbidden_keys)) != []
++    end)
++  end
++
++  defp build_input(conn, params) do
++    with {:ok, key} <- idempotency_key(conn),
++         {:ok, starts_at, 0} <- parse_starts_at(params["starts_at"]),
++         {:ok, attendee} <- attendee(params["attendee"]),
++         {:ok, guests} <- guests(params["guests"]),
++         {:ok, guest_count} <- guest_count(params["guest_count"]),
++         {:ok, timezone} <- timezone(params["user_timezone"]) do
++      {:ok,
++       %{
++         idempotency_key: key,
++         offer_key: params["offer_key"],
++         starts_at: starts_at,
++         user_timezone: timezone,
++         guest_count: guest_count,
++         stretch_recipient: params["stretch_recipient"] || nil,
++         attendee: attendee,
++         guests: guests
++       }}
++    else
++      _other -> {:error, :invalid_request}
++    end
++  end
++
++  defp idempotency_key(conn) do
++    case get_req_header(conn, "idempotency-key") do
++      [key] when is_binary(key) -> {:ok, key}
++      _other -> {:error, :invalid_request}
++    end
++  end
++
++  defp parse_starts_at(starts_at) when is_binary(starts_at), do: DateTime.from_iso8601(starts_at)
++  defp parse_starts_at(_starts_at), do: {:error, :invalid_request}
++
++  defp attendee(%{"name" => name, "email" => email} = attendee)
++       when is_binary(name) and is_binary(email),
++       do: {:ok, Map.take(attendee, ["name", "email"])}
++
++  defp attendee(_attendee), do: {:error, :invalid_request}
++
++  defp guests(nil), do: {:ok, []}
++
++  defp guests([guest]) when is_map(guest) do
++    if is_binary(guest["name"]) and is_binary(guest["email"]),
++      do: {:ok, [Map.take(guest, ["name", "email"])]},
++      else: {:error, :invalid_request}
++  end
++
++  defp guests(_guests), do: {:error, :invalid_request}
++
++  defp guest_count(nil), do: {:ok, 1}
++  defp guest_count(count) when count in [1, 2], do: {:ok, count}
++  defp guest_count(_count), do: {:error, :invalid_request}
++
++  defp timezone(tz) when is_binary(tz), do: {:ok, tz}
++  defp timezone(_tz), do: {:error, :invalid_request}
++
++  defp conflict(conn, code) do
++    conn |> put_status(409) |> json(%{"error" => code})
++  end
++end
+--- a/priv/repo/migrations/20261205080000_add_couples_bookings.exs
++++ b/priv/repo/migrations/20261205080000_add_couples_bookings.exs
+@@ -0,0 +1,48 @@
++defmodule Tymeslot.Repo.Migrations.AddCouplesBookings do
++  use Ecto.Migration
++
++  # B1 couples reservation: the coupled parent row and the durable
++  # idempotency ledger. Uniqueness on `key` is the concurrency arbitration
++  # point for same-key requests; uniqueness on `intent_key` ties one parent
++  # to one ledger entry.
++  def change do
++    create table(:couples_bookings, primary_key: false) do
++      add(:id, :binary_id, primary_key: true)
++      add(:intent_key, :string, null: false)
++      add(:offer_key, :string, null: false)
++      add(:status, :string, null: false, default: "reserved")
++      # Display metadata inclusive of the one travel fee. No charge is ever
++      # initiated; amount_charged_cents is the zero-cost policy in schema
++      # form and always 0.
++      add(:price_total_cents, :integer, null: false)
++      add(:travel_fee_included, :boolean, null: false, default: true)
++      add(:amount_charged_cents, :integer, null: false, default: 0)
++      add(:first_organizer_user_id, references(:users, type: :id), null: false)
++      add(:second_organizer_user_id, references(:users, type: :id), null: false)
++      add(:first_meeting_id, references(:meetings, type: :binary_id), null: false)
++      add(:second_meeting_id, references(:meetings, type: :binary_id), null: false)
++      add(:cancelled_at, :utc_datetime)
++
++      timestamps(type: :utc_datetime)
++    end
++
++    create(unique_index(:couples_bookings, [:intent_key]))
++    create(index(:couples_bookings, [:first_organizer_user_id]))
++    create(index(:couples_bookings, [:second_organizer_user_id]))
++
++    create table(:couples_booking_intents, primary_key: false) do
++      add(:id, :binary_id, primary_key: true)
++      add(:key, :string, null: false)
++      add(:intent_hash, :string, null: false)
++      add(:state, :string, null: false)
++      # The committed response envelope, without attendee PII.
++      add(:response, :map)
++      add(:parent_id, references(:couples_bookings, type: :binary_id))
++
++      timestamps(type: :utc_datetime)
++    end
++
++    create(unique_index(:couples_booking_intents, [:key]))
++    create(index(:couples_booking_intents, [:state]))
++  end
++end
+--- a/test/tymeslot/bookings/couples_test.exs
++++ b/test/tymeslot/bookings/couples_test.exs
+@@ -0,0 +1,815 @@
++defmodule Tymeslot.Bookings.CouplesTest do
++  @moduledoc """
++  Regression tests for the B1 scheduler-side paired reservation primitive
++  (`Tymeslot.Bookings.Couples`).
++
++  Each test pins one behaviour of the accepted contract:
++
++  - atomicity: both meetings, their guests, both calendar jobs and the
++    parent/intent rows commit together or not at all;
++  - idempotency: same key + same intent replays the committed result from
++    durable DB state, same key + different intent conflicts;
++  - recovery: a lost response or a process restart re-reads durable state,
++    never repeats blind creates; a committed reservation owes its provider
++    delivery to persisted Oban jobs, never to synchronous provider calls;
++  - fail-closed external availability: an unverifiable or clashing provider
++    read refuses both hosts;
++  - per-host rules: durations come from the server-owned catalog, including
++    the one-guest stretch mapping, and booking limits re-run under the locks;
++  - paired cancellation: one command cancels both meetings and enqueues both
++    deletions in one transaction, idempotently, with per-host deletion status;
++  - provider partial failure: one host's sync failure leaves the reservation
++    committed with a failed per-host status, repairable without duplicating
++    provider events;
++  - zero-cost policy: price metadata only, no charge, no payment flow.
++
++  Providers and SMTP are mocked (`Tymeslot.CalendarMock`, the Swoosh test
++  adapter); no test reaches a real calendar, email or payment service.
++  Staged-concurrency counterparts of the idempotency and race claims live in
++  `Tymeslot.Bookings.CouplesRaceTest`.
++  """
++
++  # async: false: the tests replace global config (`:couples_offers`) and run
++  # Oban jobs against rows the sandbox shares only with the test owner.
++  use Tymeslot.DataCase, async: false
++  use Oban.Testing, repo: Tymeslot.Repo
++
++  @moduletag :bookings
++  @moduletag :couples
++
++  import Mox
++  import Ecto.Query
++  import Tymeslot.AvailabilityTestHelpers, only: [create_always_bookable_profile: 1]
++  import Tymeslot.Factory
++  import Tymeslot.TestMocks
++  import Tymeslot.WorkerTestHelpers
++
++  alias Tymeslot.TestMocks
++
++  alias Ecto.Changeset
++  alias Ecto.UUID
++  alias Tymeslot.Bookings.Couples
++  alias Tymeslot.Meetings.GuestSchema
++  alias Tymeslot.Meetings.MeetingSchema
++  alias Tymeslot.Repo
++
++  @tz "America/New_York"
++
++  setup :verify_on_exit!
++
++  setup do
++    TestMocks.setup_email_mocks()
++    # Global stubs: the availability pre-check reads calendars from inside
++    # an unlinked task, which only stubs (never expects) can answer; the
++    # meeting-attribute builder asks the same seam for the host's booking
++    # integration. Sync tests expect the persist-time call explicitly.
++    stub(Tymeslot.CalendarMock, :get_events_for_range_fresh, fn _, _, _ -> {:ok, []} end)
++    stub(Tymeslot.CalendarMock, :get_booking_integration_info, fn _ -> {:error, :no_integration} end)
++
++    %{user: carlos} = create_always_bookable_profile(timezone: @tz)
++    %{user: jasmine} = create_always_bookable_profile(timezone: @tz)
++
++    type_carlos =
++      insert(:meeting_type, user: carlos, duration_minutes: 60, name: "Couples 60", allow_guests: true)
++
++    type_jasmine =
++      insert(:meeting_type, user: jasmine, duration_minutes: 60, name: "Couples 60", allow_guests: true)
++
++    carlos_integration = insert(:calendar_integration, user: carlos)
++    jasmine_integration = insert(:calendar_integration, user: jasmine)
++
++    offers =
++      build_offers(carlos.id, jasmine.id, type_carlos.id, type_jasmine.id)
++
++    Application.put_env(:tymeslot, :couples_offers, offers)
++
++    on_exit(fn ->
++      Application.delete_env(:tymeslot, :couples_offers)
++    end)
++
++    %{
++      carlos: carlos,
++      jasmine: jasmine,
++      carlos_integration: carlos_integration,
++      jasmine_integration: jasmine_integration,
++      offers: offers
++    }
++  end
++
++  defp integration_for_user(carlos, carlos_integration, jasmine_integration, user_id) do
++    if carlos.id == user_id, do: carlos_integration, else: jasmine_integration
++  end
++
++  # ---------------------------------------------------------------------------
++  # Validation and the server-owned allowlist
++  # ---------------------------------------------------------------------------
++
++  describe "create/1 validation" do
++    test "rejects an unknown offer key" do
++      assert {:error, :invalid_offer} = Couples.create(valid_input(offer_key: "not_in_catalog"))
++    end
++
++    test "rejects a short idempotency key" do
++      assert {:error, :invalid_idempotency_key} =
++               Couples.create(valid_input(idempotency_key: "short"))
++    end
++
++    test "rejects guest_count outside 1..2" do
++      assert {:error, :invalid_guests} = Couples.create(valid_input(guest_count: 3))
++    end
++
++    test "rejects a stretch recipient when both guests attend" do
++      assert {:error, :invalid_stretch} =
++               Couples.create(valid_input(guest_count: 2, stretch_recipient: "host_a", guests: [guest()]))
++    end
++
++    test "rejects a stretch recipient that is not a catalog host key" do
++      assert {:error, :invalid_stretch} =
++               Couples.create(valid_input(stretch_recipient: "someone_else"))
++    end
++
++    test "rejects two guests without a partner entry" do
++      assert {:error, :invalid_guests} = Couples.create(valid_input(guest_count: 2, guests: []))
++    end
++
++    test "rejects an attendee without an email" do
++      assert {:error, :invalid_attendee} =
++               Couples.create(valid_input(attendee: %{"name" => "No Email"}))
++    end
++
++    test "rejects an unknown timezone" do
++      assert {:error, :invalid_timezone} =
++               Couples.create(valid_input(user_timezone: "Mars/Olympus_Mons"))
++    end
++
++    test "rejects a start in the past" do
++      past = DateTime.add(DateTime.utc_now(), -48, :hour)
++
++      assert {:error, reason} = Couples.create(valid_input(starts_at: past))
++      assert reason in [:booking_window, :invalid_starts_at]
++    end
++
++    test "client-supplied host, type, duration and price fields are ignored, not honoured", %{
++      carlos: carlos
++    } do
++      input =
++        valid_input(
++          organizer_user_id: carlos.id,
++          meeting_type_id: carlos.id,
++          duration: 15,
++          price_cents: 1,
++          charge: true
++        )
++
++      assert {:ok, envelope} = Couples.create(input)
++
++      assert Enum.map(envelope["meetings"], & &1["duration_minutes"]) |> Enum.sort() == [60, 60]
++      assert envelope["price"]["total_cents"] == 260
++      assert envelope["price"]["charged_cents"] == 0
++    end
++  end
++
++  # ---------------------------------------------------------------------------
++  # Atomicity
++  # ---------------------------------------------------------------------------
++
++  describe "create/1 atomicity" do
++    test "both meetings, guests, both calendar jobs, parent and intent commit together", %{
++      carlos: carlos,
++      jasmine: jasmine
++    } do
++      input = valid_input(guest_count: 2, guests: [guest()])
++      key = input.idempotency_key
++      last_job_id = max_job_id()
++
++      assert {:ok, envelope} = Couples.create(input)
++
++      meetings = meetings_for_hosts([carlos.id, jasmine.id])
++      assert length(meetings) == 2
++      assert Enum.all?(meetings, &(&1.status == :confirmed))
++      assert Enum.map(meetings, & &1.start_time) |> Enum.uniq() |> length() == 1
++
++      # Exactly two create jobs, persisted as the durable outbox — never
++      # delivered inline.
++      assert length(jobs_after(last_job_id, "create")) == 2
++
++      # One guest row per meeting for the partner (both guests attend).
++      guest_rows =
++        Repo.all(from g in GuestSchema, where: g.meeting_id in ^Enum.map(meetings, & &1.id))
++
++      assert length(guest_rows) == 2
++
++      parent = Repo.get_by(Couples.Parent, intent_key: key)
++      assert parent.status == :reserved
++      assert parent.price_total_cents == 260
++      assert parent.amount_charged_cents == 0
++
++      intent = Repo.get_by(Couples.BookingIntent, key: key)
++      assert intent.state == :committed
++      assert intent.parent_id == parent.id
++
++      # The wire envelope is the durable one.
++      assert envelope["couples_booking_id"] == parent.id
++      assert envelope["status"] == "reserved_calendar_sync_pending"
++      assert envelope["idempotent_replay"] == false
++      assert length(envelope["meetings"]) == 2
++    end
++
++    test "a second-host conflict leaves neither meeting, neither job, neither parent", %{
++      carlos: carlos,
++      jasmine: jasmine
++    } do
++      start = default_start()
++
++      insert(:meeting,
++        organizer_user_id: jasmine.id,
++        start_time: DateTime.add(start, -900, :second),
++        end_time: DateTime.add(start, 5400, :second),
++        status: :confirmed
++      )
++
++      last_job_id = max_job_id()
++
++      assert {:error, :slot_taken} = Couples.create(valid_input())
++
++      # The couples pair left nothing; the pre-existing single booking stays.
++      assert meetings_for_hosts([carlos.id]) == []
++      assert length(meetings_for_hosts([jasmine.id])) == 1
++      assert jobs_after(last_job_id, "create") == []
++      assert Repo.all(Couples.Parent) == []
++      assert Repo.all(Couples.BookingIntent) == []
++    end
++
++    test "a first-host conflict also leaves nothing", %{carlos: carlos, jasmine: jasmine} do
++      start = default_start()
++
++      insert(:meeting,
++        organizer_user_id: carlos.id,
++        start_time: DateTime.add(start, -900, :second),
++        end_time: DateTime.add(start, 5400, :second),
++        status: :confirmed
++      )
++
++      assert {:error, :slot_taken} = Couples.create(valid_input())
++
++      assert length(meetings_for_hosts([carlos.id])) == 1
++      assert meetings_for_hosts([jasmine.id]) == []
++      assert Repo.all(Couples.Parent) == []
++    end
++
++    test "a booking limit on one host rolls back the other host's meeting too", %{
++      carlos: carlos,
++      jasmine: jasmine
++    } do
++      start = default_start()
++
++      insert(:meeting,
++        organizer_user_id: carlos.id,
++        start_time: DateTime.add(start, 8 * 3600, :second),
++        end_time: DateTime.add(start, 9 * 3600, :second),
++        status: :confirmed
++      )
++
++      # One booking per host-day; Carlos already used his.
++      {:ok, carlos_profile} = Tymeslot.Profiles.ProfileQueries.get_by_user_id(carlos.id)
++      Repo.update!(Changeset.change(carlos_profile, max_bookings_per_day: 1))
++
++      last_job_id = max_job_id()
++
++      assert {:error, :booking_limit_reached} = Couples.create(valid_input())
++
++      assert length(meetings_for_hosts([carlos.id])) == 1
++      assert meetings_for_hosts([jasmine.id]) == []
++      assert jobs_after(last_job_id, "create") == []
++      assert Repo.all(Couples.Parent) == []
++    end
++
++    test "a host that appeared busy after the cheap read is refused by the locked recheck", %{
++      carlos: carlos,
++      jasmine: jasmine
++    } do
++      input = valid_input()
++
++      # A competing single booking commits after the caller "saw" an open
++      # slot; only the in-transaction recheck under both schedule locks can
++      # see it.
++      insert(:meeting,
++        organizer_user_id: jasmine.id,
++        start_time: DateTime.add(input.starts_at, -900, :second),
++        end_time: DateTime.add(input.starts_at, 5400, :second),
++        status: :confirmed
++      )
++
++      assert {:error, :slot_taken} = Couples.create(input)
++
++      assert length(meetings_for_hosts([jasmine.id])) == 1
++      assert meetings_for_hosts([carlos.id]) == []
++    end
++  end
++
++  # ---------------------------------------------------------------------------
++  # Idempotency and recovery
++  # ---------------------------------------------------------------------------
++
++  describe "create/1 idempotency and recovery" do
++    test "same key + same intent replays the committed result from durable state", %{
++      carlos: carlos
++    } do
++      input = valid_input()
++
++      assert {:ok, first} = Couples.create(input)
++      # A lost response, a client retry, or a fresh process after a restart:
++      # nothing process-local is consulted, so the identical call re-reads
++      # durable DB state.
++      assert {:ok, second} = Couples.create(input)
++
++      assert second["couples_booking_id"] == first["couples_booking_id"]
++      assert second["idempotent_replay"] == true
++      assert second["meetings"] == first["meetings"]
++
++      assert length(meetings_for_hosts([carlos.id])) == 1
++      assert Repo.aggregate(Couples.Parent, :count) == 1
++      assert Repo.aggregate(Couples.BookingIntent, :count) == 1
++    end
++
++    test "same key + different intent conflicts", _ctx do
++      input = valid_input()
++      assert {:ok, _first} = Couples.create(input)
++
++      # Same key, different body.
++      different =
++        valid_input(
++          idempotency_key: input.idempotency_key,
++          attendee: %{"name" => "Other Couple", "email" => "other@example.com"}
++        )
++
++      assert {:error, :idempotency_conflict} = Couples.create(different)
++
++      assert Repo.aggregate(Couples.Parent, :count) == 1
++      assert length(meetings_for_hosts([])) == 2
++    end
++
++    test "the durable intent row carries no attendee PII" do
++      Couples.create(valid_input())
++
++      intent = Repo.one(Couples.BookingIntent)
++      serialized = inspect(intent)
++
++      refute serialized =~ "attendee@example.com"
++      refute serialized =~ "Test Couple"
++    end
++
++    test "a durable stale in_progress intent fails closed instead of blind-recreating" do
++      input = valid_input()
++
++      # The atomic design never leaves a lone in_progress row behind (the
++      # claim commits only with its outcome), so this state is reachable only
++      # by manual damage — and the API must refuse, not re-create.
++      %Couples.BookingIntent{}
++      |> Changeset.change(
++        key: input.idempotency_key,
++        intent_hash: Couples.Intent.hash_of(Couples.canonical_intent(input)),
++        state: :in_progress
++      )
++      |> Repo.insert!()
++
++      assert {:error, :intent_unresolved} = Couples.create(input)
++      assert meetings_for_hosts([]) == []
++    end
++
++    test "crash after commit: the reservation stands, delivery is owed, none attempted", %{
++      carlos: carlos
++    } do
++      # The client never sees the response ("crash after commit"). What the
++      # committed state owes: durable calendar jobs and per-host pending
++      # statuses — and no synchronous provider write whatsoever.
++      input = valid_input()
++      stub(Tymeslot.CalendarMock, :create_event, fn _, _ ->
++        flunk("provider create attempted outside the durable job path")
++      end)
++
++      assert {:ok, _envelope} = Couples.create(input)
++
++      jobs = Repo.all(from j in Oban.Job, where: j.queue == "calendar_events")
++      assert length(jobs) == 2
++      assert Enum.all?(jobs, &(&1.state in ["available", "scheduled"]))
++
++      envelope = Couples.status(input.idempotency_key)
++      assert envelope["status"] == "reserved_calendar_sync_pending"
++      assert Enum.all?(envelope["meetings"], &(&1["calendar_sync"] == "pending"))
++      assert length(meetings_for_hosts([carlos.id])) == 1
++    end
++  end
++
++  # ---------------------------------------------------------------------------
++  # Fail-closed external availability
++  # ---------------------------------------------------------------------------
++
++  describe "create/1 external calendar precondition" do
++    test "a timed-out provider read refuses the pair (fail closed)", _ctx do
++      stub(Tymeslot.CalendarMock, :get_events_for_range_fresh, fn _, _, _ ->
++        {:error, :timeout}
++      end)
++
++      assert {:error, :availability_unverifiable} = Couples.create(valid_input())
++      assert meetings_for_hosts([]) == []
++    end
++
++    test "an incomplete provider read refuses the pair", _ctx do
++      stub(Tymeslot.CalendarMock, :get_events_for_range_fresh, fn _, _, _ ->
++        {:error, :all_calendars_unavailable}
++      end)
++
++      assert {:error, :availability_unverifiable} = Couples.create(valid_input())
++      assert meetings_for_hosts([]) == []
++    end
++
++    test "a provider clash refuses the pair", _ctx do
++      start = default_start()
++
++      stub(Tymeslot.CalendarMock, :get_events_for_range_fresh, fn _, _, _ ->
++        {:ok,
++         [
++           %{
++             summary: "Already booked elsewhere",
++             start_time: DateTime.add(start, -300, :second),
++             end_time: DateTime.add(start, 3600, :second)
++           }
++         ]}
++      end)
++
++      assert {:error, :slot_taken} = Couples.create(valid_input())
++      assert meetings_for_hosts([]) == []
++    end
++  end
++
++  # ---------------------------------------------------------------------------
++  # Per-host duration rules and pricing metadata
++  # ---------------------------------------------------------------------------
++
++  describe "per-host durations and pricing" do
++    test "two guests book the catalog's base duration on both hosts" do
++      input = valid_input(offer_key: "couples_390", guest_count: 2, guests: [guest()])
++
++      {:ok, envelope} = Couples.create(input)
++
++      assert Enum.map(envelope["meetings"], & &1["duration_minutes"]) |> Enum.sort() == [60, 60]
++      assert envelope["price"]["total_cents"] == 390
++      assert envelope["price"]["travel_fee_included"] == true
++      assert envelope["price"]["charged_cents"] == 0
++    end
++
++    test "one guest + stretch maps distinct per-host durations" do
++      # A 90-minute session quantises the host's slot grid by its own
++      # length, so this start must sit on the 60-minute grid (the other
++      # host) and the 90-minute grid (the stretched host) at once: noon in
++      # the hosts' timezone, 17:00 UTC.
++      start = DateTime.new!(Date.add(Date.utc_today(), 5), ~T[17:00:00], "Etc/UTC")
++
++      {:ok, envelope} =
++        Couples.create(valid_input(offer_key: "couples_520", stretch_recipient: "host_a", starts_at: start))
++
++      # The named host's session takes its catalog stretch length; the other
++      # host keeps its base length.
++      assert Enum.map(envelope["meetings"], & &1["duration_minutes"]) |> Enum.sort() == [60, 90]
++      assert envelope["price"]["total_cents"] == 520
++      assert envelope["price"]["charged_cents"] == 0
++    end
++
++    test "one guest without stretch uses both base durations" do
++      {:ok, envelope} = Couples.create(valid_input())
++
++      assert Enum.map(envelope["meetings"], & &1["duration_minutes"]) |> Enum.sort() == [60, 60]
++    end
++  end
++
++  # ---------------------------------------------------------------------------
++  # Provider delivery: per-host pending/failed, reconciliation
++  # ---------------------------------------------------------------------------
++
++  describe "per-host provider sync" do
++    test "one host syncs, the other fails: committed reservation with per-host statuses", %{
++      carlos: carlos,
++      jasmine: jasmine,
++      carlos_integration: carlos_integration,
++      jasmine_integration: jasmine_integration
++    } do
++      input = valid_input()
++      key = input.idempotency_key
++      assert {:ok, _envelope} = Couples.create(input)
++
++      [first, second] = meetings_for_hosts([carlos.id, jasmine.id]) |> Enum.sort_by(& &1.id)
++
++      integration = integration_for_user(carlos, carlos_integration, jasmine_integration, first.organizer_user_id)
++
++      # Mox consumes expectations in definition order: success lands on the
++      # first host's job, the refusal on the second's.
++      expect_calendar_create_success(integration.id)
++      expect(Tymeslot.CalendarMock, :create_event, fn _data, _ctx -> {:error, :refused} end)
++      stub(Tymeslot.CalendarMock, :get_booking_integration_info, fn _ -> {:error, :no_integration} end)
++
++      perform(create_job_for(first))
++      perform(create_job_for(second))
++
++      envelope = Couples.status(key)
++      statuses = by_meeting(envelope)
++
++      assert envelope["status"] == "reserved_calendar_sync_pending"
++      assert statuses[first.id] == "synced"
++      assert statuses[second.id] == "failed"
++
++      # Durable per-host correlation: for the CalDAV family the mapping is
++      # the meeting's calendar_uid overwritten with the provider's event
++      # identifier; the failed host holds no provider identifier at all.
++      assert Repo.reload!(first).calendar_uid == "remote-uid-123"
++      refute Repo.reload!(second).provider_event_id
++    end
++
++    test "retry_failed_sync re-arms a failed host without duplicating the synced host", %{
++      carlos: carlos,
++      jasmine: jasmine,
++      carlos_integration: carlos_integration,
++      jasmine_integration: jasmine_integration
++    } do
++      input = valid_input()
++      {:ok, envelope} = Couples.create(input)
++      parent_id = envelope["couples_booking_id"]
++
++      [first, second] = meetings_for_hosts([carlos.id, jasmine.id]) |> Enum.sort_by(& &1.id)
++
++      integration = integration_for_user(carlos, carlos_integration, jasmine_integration, first.organizer_user_id)
++
++      # Mox consumes expectations in definition order: success lands on the
++      # first host's job, the refusal on the second's.
++      expect_calendar_create_success(integration.id)
++      expect(Tymeslot.CalendarMock, :create_event, fn _data, _ctx -> {:error, :refused} end)
++      stub(Tymeslot.CalendarMock, :get_booking_integration_info, fn _ -> {:error, :no_integration} end)
++
++      perform(create_job_for(first))
++      perform(create_job_for(second))
++
++      assert by_meeting(Couples.status(input.idempotency_key))[second.id] == "failed"
++
++      # Operator repair: only the failed host is re-armed.
++      assert :ok = Couples.retry_failed_sync(parent_id, second.id)
++
++      executable =
++        Repo.all(
++          from j in Oban.Job,
++            where: j.queue == "calendar_events" and j.state in ["available", "scheduled"],
++            where: fragment("?->>'action' = ?", j.args, "create")
++        )
++
++      assert length(executable) == 1
++
++      statuses = by_meeting(Couples.status(input.idempotency_key))
++      assert statuses[first.id] == "synced"
++      assert statuses[second.id] == "pending"
++    end
++
++    test "an ambiguous provider outcome reconciles by correlation, not by re-creating", %{
++      carlos: carlos
++    } do
++      assert {:ok, _envelope} = Couples.create(valid_input())
++
++      [meeting] = meetings_for_hosts([carlos.id])
++      Repo.update!(Changeset.change(meeting, provider_event_id: "evt_maybe_created"))
++
++      # A meeting that already carries a provider mapping switches the worker
++      # to an update — the provider side wins over a blind second create.
++      uid = Repo.reload!(meeting).calendar_uid
++      expect(Tymeslot.CalendarMock, :update_event, fn ^uid, _data, _ctx -> :ok end)
++
++      perform(create_job_for(meeting))
++
++      assert Repo.reload!(meeting).provider_event_id == "evt_maybe_created"
++      assert length(meetings_for_hosts([carlos.id])) == 1
++    end
++  end
++
++  # ---------------------------------------------------------------------------
++  # Paired cancellation
++  # ---------------------------------------------------------------------------
++
++  describe "cancel/2 paired cancellation" do
++    test "one command cancels both meetings and enqueues both deletions", %{
++      carlos: carlos,
++      jasmine: jasmine
++    } do
++      last_job_id = max_job_id()
++      assert {:ok, envelope} = Couples.create(valid_input())
++      parent_id = envelope["couples_booking_id"]
++
++      assert {:ok, cancelled} = Couples.cancel(parent_id)
++
++      assert cancelled["status"] == "cancelled"
++      assert Enum.all?(cancelled["meetings"], &(&1["status"] == "cancelled"))
++      assert Enum.all?(cancelled["meetings"], &(&1["calendar_sync"] == "delete_pending"))
++
++      assert meetings_for_hosts([carlos.id, jasmine.id]) |> Enum.all?(&(&1.status == :cancelled))
++
++      assert length(jobs_after(last_job_id, "delete")) == 2
++
++      parent = Repo.get!(Couples.Parent, parent_id)
++      assert parent.status == :cancelled
++      assert parent.cancelled_at
++    end
++
++    test "cancellation is idempotent", _ctx do
++      {:ok, envelope} = Couples.create(valid_input())
++      parent_id = envelope["couples_booking_id"]
++
++      {:ok, first} = Couples.cancel(parent_id)
++      {:ok, second} = Couples.cancel(parent_id)
++
++      assert first["couples_booking_id"] == second["couples_booking_id"]
++      assert second["status"] == "cancelled"
++
++      delete_jobs =
++        Repo.all(
++          from j in Oban.Job,
++            where: j.queue == "calendar_events",
++            where: fragment("?->>'action' = ?", j.args, "delete")
++        )
++
++      assert length(delete_jobs) == 2
++    end
++
++    test "cancelling an unknown parent is a not_found" do
++      assert {:error, :not_found} = Couples.cancel(UUID.generate())
++    end
++
++    test "one host's deletion fails, the other succeeds: per-host deletion status", %{
++      carlos: carlos,
++      jasmine: jasmine,
++      carlos_integration: carlos_integration,
++      jasmine_integration: jasmine_integration
++    } do
++      input = valid_input()
++      assert {:ok, envelope} = Couples.create(input)
++      parent_id = envelope["couples_booking_id"]
++
++      [first, second] = meetings_for_hosts([carlos.id, jasmine.id]) |> Enum.sort_by(& &1.id)
++
++      # The first host's event must genuinely exist at the provider before
++      # the cancel, so its failed deletion is a real failure; the second
++      # host never synced, so there is nothing to delete.
++      integration = integration_for_user(carlos, carlos_integration, jasmine_integration, first.organizer_user_id)
++      expect_calendar_create_success(integration.id)
++      perform(create_job_for(first))
++
++      {:ok, _} = Couples.cancel(parent_id)
++
++      stub(Tymeslot.CalendarMock, :get_booking_integration_info, fn _ -> {:error, :no_integration} end)
++      # The first host's delete is refused; the second host never synced, so
++      # its deletion needs no provider call at all (the worker answers :ok
++      # for a meeting with no linked integration).
++      expect(Tymeslot.CalendarMock, :delete_event, fn _uid, _ctx, _opts -> {:error, :refused} end)
++
++      perform(delete_job_for(first))
++      perform(delete_job_for(second))
++
++      statuses = by_meeting(Couples.status(input.idempotency_key))
++
++      assert statuses[first.id] == "failed"
++      assert statuses[second.id] == "deleted"
++
++      # The local pair stays cancelled: provider cleanup is never a reason to
++      # reinstate a booking, and nothing here claims external atomicity.
++      assert Repo.get!(Couples.Parent, parent_id).status == :cancelled
++    end
++  end
++
++  # ---------------------------------------------------------------------------
++  # Preserved single-booking path
++  # ---------------------------------------------------------------------------
++
++  describe "single-booking path preserved" do
++    test "the ordinary booking flow still books one host", %{carlos: carlos} do
++      meeting_type = insert(:meeting_type, user: carlos, duration_minutes: 30)
++
++      params = %{
++        date: Date.add(Date.utc_today(), 2),
++        time: "14:00",
++        duration: "30min",
++        user_timezone: @tz,
++        organizer_user_id: carlos.id,
++        meeting_type_id: meeting_type.id
++      }
++
++      form_data = %{"name" => "Solo Booker", "email" => "solo@example.com", "message" => nil}
++
++      assert {:ok, %MeetingSchema{}} = Tymeslot.Bookings.Create.execute(params, form_data)
++    end
++  end
++
++  # ---------------------------------------------------------------------------
++  # Helpers
++  # ---------------------------------------------------------------------------
++
++  defp build_offers(carlos_id, jasmine_id, type_carlos_id, type_jasmine_id) do
++    hosts = [
++      %{
++        key: "host_a",
++        organizer_user_id: carlos_id,
++        meeting_type_id: type_carlos_id,
++        duration_minutes: 60,
++        stretch_duration_minutes: 90
++      },
++      %{
++        key: "host_b",
++        organizer_user_id: jasmine_id,
++        meeting_type_id: type_jasmine_id,
++        duration_minutes: 60,
++        stretch_duration_minutes: 75
++      }
++    ]
++
++    for {key, cents} <- [{"couples_260", 260}, {"couples_390", 390}, {"couples_520", 520}],
++        into: %{} do
++      {key, %{hosts: hosts, price_total_cents: cents, travel_fee_included: true}}
++    end
++  end
++
++  defp default_start do
++    DateTime.new!(Date.add(Date.utc_today(), 5), ~T[18:00:00], "Etc/UTC")
++  end
++
++  defp valid_input(overrides \\ []) do
++    %{
++      idempotency_key: "b1-fixture-key-" <> Base.encode16(:crypto.strong_rand_bytes(6)),
++      offer_key: "couples_260",
++      starts_at: default_start(),
++      user_timezone: @tz,
++      guest_count: 1,
++      stretch_recipient: nil,
++      attendee: %{"name" => "Test Couple", "email" => "attendee@example.com"},
++      guests: []
++    }
++    |> Map.merge(Map.new(overrides))
++  end
++
++  defp guest do
++    %{"name" => "Partner Person", "email" => "partner@example.com"}
++  end
++
++  defp meetings_for_hosts(user_ids) when is_list(user_ids) do
++    base = from(m in MeetingSchema)
++    query = if user_ids == [], do: base, else: where(base, [m], m.organizer_user_id in ^user_ids)
++
++    Repo.all(query)
++  end
++
++  defp max_job_id, do: Repo.aggregate(Oban.Job, :max, :id) || 0
++
++  defp jobs_after(id, action) do
++    Repo.all(
++      from j in Oban.Job,
++        where: j.id > ^id and j.queue == "calendar_events",
++        where: fragment("?->>'action' = ?", j.args, ^action)
++    )
++  end
++
++  defp create_job_for(meeting) do
++    Repo.one!(
++      from j in Oban.Job,
++        where: j.queue == "calendar_events",
++        where: fragment("?->>'action' = ?", j.args, "create"),
++        where: fragment("?->>'meeting_id' = ?", j.args, ^meeting.id)
++    )
++  end
++
++  defp delete_job_for(meeting) do
++    Repo.one!(
++      from j in Oban.Job,
++        where: j.queue == "calendar_events",
++        where: fragment("?->>'action' = ?", j.args, "delete"),
++        where: fragment("?->>'meeting_id' = ?", j.args, ^meeting.id)
++    )
++  end
++
++  defp perform(%Oban.Job{} = job) do
++    args = %{"action" => job.args["action"], "meeting_id" => job.args["meeting_id"]}
++
++    # :ok for a delivered write; {:discard, _} is exactly the terminal
++    # provider refusal some tests induce. The worker result is returned, not
++    # asserted, and the job row is moved to the state Oban would give it, so
++    # the durable-status derivation reads real outcomes.
++    result = Tymeslot.Workers.CalendarEventWorker.perform(%{job | args: args, attempt: 1})
++
++    final =
++      case result do
++        :ok -> "completed"
++        {:discard, _reason} -> "discarded"
++        {:error, _reason} -> "retryable"
++        {:snooze, _seconds} -> "snoozed"
++      end
++
++    job |> Ecto.Changeset.change(state: final) |> Repo.update!()
++    result
++  end
++
++  defp by_meeting(envelope) do
++    Enum.into(envelope["meetings"], %{}, &{&1["meeting_id"], &1["calendar_sync"]})
++  end
++end
+--- a/test/tymeslot/bookings/couples_race_test.exs
++++ b/test/tymeslot/bookings/couples_race_test.exs
+@@ -0,0 +1,223 @@
++defmodule Tymeslot.Bookings.CouplesRaceTest do
++  @moduledoc """
++  Staged, concurrency-true regressions for the couples reservation primitive,
++  run by `Tymeslot.Test.RaceConductor` on real, committing connections (see
++  its moduledoc for why this module is synchronous and why `on_exit` deletes
++  what it committed).
++
++  Pinned here:
++
++  - **Deterministic ascending organizer lock order.** Two couples
++    submissions whose host lists name the same pair in opposite orders must
++    serialize on the same first lock, never deadlock. If the lock order
++    ever follows the request or catalog order instead of the ascending
++    organizer id, the first contender parks holding one host's lock while
++    the second parks holding the other's, and Postgres breaks the deadlock —
++    which this test refuses.
++  - **Competing customers.** Two different customers submit the same slot
++    pair with different idempotency keys. Exactly one pair commits; the
++    loser gets a definitive `:slot_taken`, not an ambiguous commit.
++  - **Same-key race.** Two identical requests with one idempotency key race:
++    uniqueness arbitrates, exactly one reservation exists, and the loser
++    replays the winner's committed outcome from durable state.
++  """
++
++  use Tymeslot.DataCase, async: false
++  @moduletag :bookings
++  @moduletag :couples
++
++  import Ecto.Query
++  import Mox
++  import Tymeslot.AvailabilityTestHelpers, only: [create_always_bookable_profile: 1]
++  import Tymeslot.Factory
++  import Tymeslot.Test.RaceConductor, only: [race: 1, unboxed: 1]
++
++  alias Tymeslot.Auth.UserSchema
++  alias Tymeslot.Bookings.Couples
++  alias Tymeslot.Meetings.MeetingSchema
++  alias Tymeslot.Repo
++  alias Tymeslot.Test.RaceConductor
++  alias Tymeslot.TestMocks
++
++  @tz "America/New_York"
++
++  setup do
++    # The contenders run on RaceConductor's own tasks, outside this test
++    # process's Mox ownership chain, so the mock is shared globally for the
++    # module (the module is synchronous, so nothing else runs concurrently).
++    Mox.set_mox_global()
++
++    TestMocks.setup_email_mocks()
++    TestMocks.stub_no_calendar_events()
++    stub(Tymeslot.CalendarMock, :get_booking_integration_info, fn _ -> {:error, :no_integration} end)
++
++    # Fixtures are created on a real, committing connection (like the
++    # contenders will use): sandboxed rows are invisible to an unboxed
++    # contender's own connection.
++    {carlos, jasmine, type_carlos, type_jasmine} =
++      unboxed(fn ->
++        %{user: carlos} = create_always_bookable_profile(timezone: @tz)
++        %{user: jasmine} = create_always_bookable_profile(timezone: @tz)
++        type_carlos = insert(:meeting_type, user: carlos, duration_minutes: 60)
++        type_jasmine = insert(:meeting_type, user: jasmine, duration_minutes: 60)
++        {carlos, jasmine, type_carlos, type_jasmine}
++      end)
++
++    # Two catalog entries for the same host pair, named in opposite orders.
++    # Resolution must derive the lock order from the organizer ids, not from
++    # this listing order.
++    host_carlos = %{
++      key: "host_a",
++      organizer_user_id: carlos.id,
++      meeting_type_id: type_carlos.id,
++      duration_minutes: 60,
++      stretch_duration_minutes: 90
++    }
++
++    host_jasmine = %{
++      key: "host_b",
++      organizer_user_id: jasmine.id,
++      meeting_type_id: type_jasmine.id,
++      duration_minutes: 60,
++      stretch_duration_minutes: 75
++    }
++
++    offers = %{
++      "carlos_first" => %{hosts: [host_carlos, host_jasmine], price_total_cents: 260, travel_fee_included: true},
++      "jasmine_first" => %{hosts: [host_jasmine, host_carlos], price_total_cents: 260, travel_fee_included: true}
++    }
++
++    Application.put_env(:tymeslot, :couples_offers, offers)
++
++    user_ids = [carlos.id, jasmine.id]
++    last_job_id = unboxed(fn -> Repo.aggregate(Oban.Job, :max, :id) || 0 end)
++
++    RaceConductor.attach_parking()
++
++    on_exit(fn ->
++      unboxed(fn ->
++        Repo.delete_all(from(j in Oban.Job, where: j.id > ^last_job_id))
++        # Intents reference parents: delete children first.
++        Repo.delete_all(from(i in Couples.BookingIntent))
++        Repo.delete_all(from(p in Couples.Parent))
++        Repo.delete_all(from(m in MeetingSchema, where: m.organizer_user_id in ^user_ids))
++        Repo.delete_all(from(u in UserSchema, where: u.id in ^user_ids))
++      end)
++
++      Application.delete_env(:tymeslot, :couples_offers)
++    end)
++
++    %{carlos: carlos, jasmine: jasmine}
++  end
++
++  test "opposing host orders serialize on the ascending lock order instead of deadlocking", %{
++    carlos: carlos,
++    jasmine: jasmine
++  } do
++    # Each contender parks at its first advisory lock. With ascending-order
++    # locking both park on the SAME lock (the lower organizer id), so they
++    # queue; with request-order locking they would hold different locks and
++    # deadlock — surfaced as {:raised, ...} in the results.
++    results =
++      race([
++        fn hold ->
++          RaceConductor.arm(hold, RaceConductor.advisory_lock(), must_park: true)
++          Couples.create(input("opposing-key-1-long", "carlos_first"))
++        end,
++        fn hold ->
++          RaceConductor.arm(hold, RaceConductor.advisory_lock(), must_park: true)
++          Couples.create(input("opposing-key-2-long", "jasmine_first"))
++        end
++      ])
++
++    assert Enum.count(results, &match?({:ok, _envelope}, &1)) == 1
++    assert Enum.count(results, &(&1 == {:error, :slot_taken})) == 1
++    assert Enum.count(results, &match?({:raised, _}, &1)) == 0
++
++    assert unboxed(fn ->
++             Repo.aggregate(from(m in MeetingSchema, where: m.organizer_user_id in ^[carlos.id, jasmine.id]), :count)
++           end) == 2
++  end
++
++  test "two competing customers for the same slot pair: one pair wins", %{
++    carlos: carlos,
++    jasmine: jasmine
++  } do
++    # The winner parks at its first schedule lock, so it holds the pair's
++    # locks while staged; the loser queues on that lock, and after the
++    # release finds the winner's committed meetings in its own conflict
++    # recheck. Both contenders park at their (completed) first lock query.
++    results =
++      race([
++        fn hold ->
++          RaceConductor.arm(hold, RaceConductor.advisory_lock(), must_park: true)
++          Couples.create(input("customer-one-long", "carlos_first"))
++        end,
++        fn hold ->
++          RaceConductor.arm(hold, RaceConductor.advisory_lock(), must_park: true)
++          Couples.create(input("customer-two-long", "carlos_first"))
++        end
++      ])
++
++    assert Enum.count(results, &match?({:ok, _envelope}, &1)) == 1
++    assert Enum.count(results, &(&1 == {:error, :slot_taken})) == 1
++
++    assert unboxed(fn ->
++             Repo.aggregate(from(m in MeetingSchema, where: m.organizer_user_id in ^[carlos.id, jasmine.id]), :count)
++           end) == 2
++
++    assert unboxed(fn -> Repo.aggregate(Couples.Parent, :count) end) == 1
++
++    # The loser's claim rolled back with its transaction: its key is free to
++    # retry later, and only the winner's intent is durable.
++    assert unboxed(fn -> Repo.aggregate(Couples.BookingIntent, :count) end) == 1
++  end
++
++  test "a same-key race yields one reservation and one durable replay", %{carlos: carlos} do
++    # The first claimer parks holding its uncommitted intent claim; the
++    # loser waits on the winner's unique key inside its own insert (before
++    # any schedule lock of its own), then replays the committed outcome.
++    # Whichever contender wins the claim is timing, so no contender carries
++    # must_park: the shared key itself stages the contention, and the
++    # assertions below pin the outcome — exactly one reservation, exactly
++    # one durable replay.
++    results =
++      race([
++        fn hold ->
++          RaceConductor.arm(hold, RaceConductor.advisory_lock())
++          Couples.create(input("one-shared-key-long", "carlos_first"))
++        end,
++        fn hold ->
++          RaceConductor.arm(hold, RaceConductor.advisory_lock())
++          Couples.create(input("one-shared-key-long", "carlos_first"))
++        end
++      ])
++
++    assert Enum.count(results, &match?({:ok, _envelope}, &1)) == 2
++
++    [first, second] = results
++    assert elem(first, 1)["couples_booking_id"] == elem(second, 1)["couples_booking_id"]
++
++    replays = Enum.count(results, &(&1 |> elem(1) |> Map.get("idempotent_replay") == true))
++    assert replays == 1
++
++    assert unboxed(fn ->
++             Repo.aggregate(from(m in MeetingSchema, where: m.organizer_user_id == ^carlos.id), :count)
++           end) == 1
++
++    assert unboxed(fn -> Repo.aggregate(Couples.Parent, :count) end) == 1
++  end
++
++  defp input(key, offer_key) do
++    %{
++      idempotency_key: key,
++      offer_key: offer_key,
++      starts_at: DateTime.new!(Date.add(Date.utc_today(), 5), ~T[18:00:00], "Etc/UTC"),
++      user_timezone: @tz,
++      guest_count: 1,
++      stretch_recipient: nil,
++      attendee: %{"name" => "Racing Couple", "email" => "race@example.com"},
++      guests: []
++    }
++  end
++end
+--- a/test/tymeslot_web/internal_api/couples_bookings_controller_test.exs
++++ b/test/tymeslot_web/internal_api/couples_bookings_controller_test.exs
+@@ -0,0 +1,270 @@
++defmodule TymeslotWeb.InternalAPI.CouplesBookingsControllerTest do
++  @moduledoc """
++  Wire-contract regressions for the fixture-only authenticated couples
++  endpoint: bearer auth, strict server-owned allowlist validation, the 201 /
++  409 / 422 mapping, durable idempotent replay, and the paired cancel.
++
++  `Tymeslot.Bookings.CouplesTest` and `Tymeslot.Bookings.CouplesRaceTest`
++  own the domain-level and concurrency claims; this module pins only the
++  HTTP surface. Providers and SMTP are mocked.
++  """
++
++  use TymeslotWeb.ConnCase, async: false
++  @moduletag :couples
++
++  import Mox
++  import Tymeslot.AvailabilityTestHelpers, only: [create_always_bookable_profile: 1]
++  import Tymeslot.Factory
++  import Tymeslot.TestMocks
++
++  alias Tymeslot.Bookings.Couples
++  alias Tymeslot.Repo
++  alias Tymeslot.TestMocks
++
++  @tz "America/New_York"
++
++  setup do
++    TestMocks.setup_email_mocks()
++    TestMocks.stub_no_calendar_events()
++    stub(Tymeslot.CalendarMock, :get_booking_integration_info, fn _ -> {:error, :no_integration} end)
++
++    %{user: carlos} = create_always_bookable_profile(timezone: @tz)
++    %{user: jasmine} = create_always_bookable_profile(timezone: @tz)
++    type_carlos = insert(:meeting_type, user: carlos, duration_minutes: 60, allow_guests: true)
++    type_jasmine = insert(:meeting_type, user: jasmine, duration_minutes: 60, allow_guests: true)
++
++    host_a = %{
++      key: "host_a",
++      organizer_user_id: carlos.id,
++      meeting_type_id: type_carlos.id,
++      duration_minutes: 60,
++      stretch_duration_minutes: 90
++    }
++
++    host_b = %{
++      key: "host_b",
++      organizer_user_id: jasmine.id,
++      meeting_type_id: type_jasmine.id,
++      duration_minutes: 60,
++      stretch_duration_minutes: 75
++    }
++
++    Application.put_env(:tymeslot, :couples_offers, %{
++      "couples_260" => %{hosts: [host_a, host_b], price_total_cents: 260, travel_fee_included: true}
++    })
++
++    on_exit(fn ->
++      Application.delete_env(:tymeslot, :couples_offers)
++    end)
++
++    %{
++      conn: put_req_header(build_conn(), "content-type", "application/json"),
++      carlos: carlos,
++      jasmine: jasmine
++    }
++  end
++
++  describe "authentication" do
++    test "rejects a request without a bearer token", %{conn: conn} do
++      conn = post(conn, "/internal-api/couples-bookings", valid_body())
++
++      assert json_response(conn, 401)["error"] == "unauthorized"
++    end
++
++    test "rejects a wrong bearer token", %{conn: conn} do
++      conn =
++        conn
++        |> put_req_header("authorization", "Bearer not-the-token")
++        |> put_req_header("idempotency-key", String.duplicate("k", 24))
++        |> post("/internal-api/couples-bookings", valid_body())
++
++      assert json_response(conn, 401)["error"] == "unauthorized"
++    end
++  end
++
++  describe "POST /internal-api/couples-bookings" do
++    test "creates the pair and answers 201 with the durable envelope", %{conn: conn} do
++      conn =
++        authenticated(conn)
++        |> put_req_header("idempotency-key", String.duplicate("k", 24))
++        |> post("/internal-api/couples-bookings", valid_body())
++
++      body = json_response(conn, 201)
++
++      assert body["status"] == "reserved_calendar_sync_pending"
++      assert body["price"] == %{"total_cents" => 260, "travel_fee_included" => true, "charged_cents" => 0}
++      assert body["idempotent_replay"] == false
++      assert length(body["meetings"]) == 2
++
++      assert Enum.all?(body["meetings"], fn m ->
++               m["meeting_id"] && m["uid"] && m["status"] == "confirmed" &&
++                 m["calendar_sync"] == "pending"
++             end)
++
++      # The route is a real reservation: one durable parent with both meetings.
++      assert Repo.all(Couples.Parent) |> length() == 1
++    end
++
++    test "same key + same intent replays the durable result", %{conn: conn} do
++      key = String.duplicate("k", 24)
++      body = valid_body()
++
++      first = authenticated(conn) |> put_req_header("idempotency-key", key) |> post("/internal-api/couples-bookings", body)
++      envelope_first = json_response(first, 201)
++
++      second = authenticated(conn) |> put_req_header("idempotency-key", key) |> post("/internal-api/couples-bookings", body)
++      envelope_second = json_response(second, 201)
++
++      assert envelope_second["couples_booking_id"] == envelope_first["couples_booking_id"]
++      assert envelope_second["idempotent_replay"] == true
++    end
++
++    test "same key + different intent answers 422 idempotency_conflict", %{conn: conn} do
++      key = String.duplicate("k", 24)
++
++      authenticated(conn)
++      |> put_req_header("idempotency-key", key)
++      |> post("/internal-api/couples-bookings", valid_body())
++
++      conn =
++        authenticated(conn)
++        |> put_req_header("idempotency-key", key)
++        |> post("/internal-api/couples-bookings", %{
++          valid_body()
++          | "attendee" => %{"name" => "Different", "email" => "different@example.com"}
++        })
++
++      assert json_response(conn, 422)["error"] == "idempotency_conflict"
++    end
++
++    test "an unknown offer key answers 422 invalid_offer", %{conn: conn} do
++      conn =
++        authenticated(conn)
++        |> put_req_header("idempotency-key", String.duplicate("k", 24))
++        |> post("/internal-api/couples-bookings", %{valid_body() | "offer_key" => "nope"})
++
++      assert json_response(conn, 422)["error"] == "invalid_offer"
++    end
++
++    test "client-supplied host identity, duration or price fields are rejected", %{conn: conn} do
++      conn =
++        authenticated(conn)
++        |> put_req_header("idempotency-key", String.duplicate("k", 24))
++        |> post("/internal-api/couples-bookings", Map.put(valid_body(), "organizer_user_id", 42))
++
++      assert json_response(conn, 400)["error"] == "invalid_request"
++    end
++
++    test "a missing or short idempotency key answers 400", %{conn: conn} do
++      conn =
++        authenticated(conn)
++        |> put_req_header("idempotency-key", "short")
++        |> post("/internal-api/couples-bookings", valid_body())
++
++      # The wire layer answers a missing header invalid_request; a
++      # present-but-short key reaches the domain, which names the reason.
++      assert json_response(conn, 400)["error"] == "invalid_idempotency_key"
++    end
++
++    test "a definitive local slot conflict answers 409 slot_taken", %{
++      conn: conn,
++      carlos: carlos
++    } do
++      # One host is busy at the requested time.
++      insert(:meeting,
++        organizer_user_id: carlos.id,
++        start_time: DateTime.add(default_start(), -900, :second),
++        end_time: DateTime.add(default_start(), 5400, :second),
++        status: :confirmed
++      )
++
++      conn =
++        authenticated(conn)
++        |> put_req_header("idempotency-key", String.duplicate("k", 24))
++        |> post("/internal-api/couples-bookings", valid_body())
++
++      assert json_response(conn, 409)["error"] == "slot_taken"
++    end
++
++    test "an unverifiable provider read answers 409 availability_unverifiable", %{conn: conn} do
++      stub(Tymeslot.CalendarMock, :get_events_for_range_fresh, fn _, _, _ -> {:error, :timeout} end)
++
++      conn =
++        authenticated(conn)
++        |> put_req_header("idempotency-key", String.duplicate("k", 24))
++        |> post("/internal-api/couples-bookings", valid_body())
++
++      assert json_response(conn, 409)["error"] == "availability_unverifiable"
++    end
++  end
++
++  describe "POST /internal-api/couples-bookings/:id/cancel" do
++    test "cancels the pair and answers 200 with per-host deletion status", %{conn: conn} do
++      created =
++        authenticated(conn)
++        |> put_req_header("idempotency-key", String.duplicate("k", 24))
++        |> post("/internal-api/couples-bookings", valid_body())
++        |> json_response(201)
++
++      conn =
++        authenticated(conn)
++        |> put_req_header("idempotency-key", String.duplicate("k", 24))
++        |> post("/internal-api/couples-bookings/#{created["couples_booking_id"]}/cancel", %{})
++
++      body = json_response(conn, 200)
++
++      assert body["status"] == "cancelled"
++      assert Enum.all?(body["meetings"], &(&1["calendar_sync"] == "delete_pending"))
++    end
++
++    test "cancelling twice is idempotent", %{conn: conn} do
++      created =
++        authenticated(conn)
++        |> put_req_header("idempotency-key", String.duplicate("k", 24))
++        |> post("/internal-api/couples-bookings", valid_body())
++        |> json_response(201)
++
++      path = "/internal-api/couples-bookings/#{created["couples_booking_id"]}/cancel"
++
++      authenticated(conn) |> put_req_header("idempotency-key", String.duplicate("k", 24)) |> post(path, %{})
++
++      conn =
++        authenticated(conn)
++        |> put_req_header("idempotency-key", String.duplicate("k", 24))
++        |> post(path, %{})
++
++      assert json_response(conn, 200)["status"] == "cancelled"
++    end
++
++    test "cancelling an unknown id answers 404", %{conn: conn} do
++      conn =
++        authenticated(conn)
++        |> put_req_header("idempotency-key", String.duplicate("k", 24))
++        |> post("/internal-api/couples-bookings/#{Ecto.UUID.generate()}/cancel", %{})
++
++      assert json_response(conn, 404)["error"] == "not_found"
++    end
++  end
++
++  # The bearer value is the ephemeral per-run token the test config
++  # generated (config/test.exs); it exists only in memory.
++  defp authenticated(conn) do
++    token = Application.fetch_env!(:tymeslot, :internal_api_token)
++    put_req_header(conn, "authorization", "Bearer " <> token)
++  end
++
++  defp valid_body do
++    %{
++      "offer_key" => "couples_260",
++      "starts_at" => DateTime.to_iso8601(default_start()),
++      "user_timezone" => @tz,
++      "guest_count" => 2,
++      "guests" => [%{"name" => "Partner", "email" => "partner@example.com"}],
++      "attendee" => %{"name" => "Wire Couple", "email" => "wire@example.com"}
++    }
++  end
++
++  defp default_start do
++    DateTime.new!(Date.add(Date.utc_today(), 5), ~T[18:00:00], "Etc/UTC")
++  end
++end

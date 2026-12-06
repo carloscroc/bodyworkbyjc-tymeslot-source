@@ -1,0 +1,43 @@
+# --- Couples internal-API surface (S2). Both keys FAIL CLOSED: -----------------
+# token unset/blank  => InternalAPIAuth answers 401 to every couples request.
+# catalog unset/blank/invalid => :couples_offers stays empty => every offer
+# resolves {:error, :invalid_offer} => no couples booking is possible.
+# Values are deployment env only; never committed, never browser-exposed.
+couples_token = System.get_env("TYMESLOT_INTERNAL_API_TOKEN")
+
+config :tymeslot, :internal_api_token,
+  if(is_binary(couples_token) and couples_token != "", do: couples_token)
+
+couples_offers_raw = System.get_env("COUPLES_OFFERS_JSON")
+
+couples_offers =
+  if is_binary(couples_offers_raw) and couples_offers_raw != "" do
+    case Jason.decode(couples_offers_raw) do
+      {:ok, offers} when is_map(offers) ->
+        Enum.map(offers, fn {k, v} ->
+          {k,
+           %{
+             hosts: Enum.map(v["hosts"], fn h ->
+               %{
+                 key: h["key"],
+                 organizer_user_id: h["organizer_user_id"],
+                 meeting_type_id: h["meeting_type_id"],
+                 duration_minutes: h["duration_minutes"],
+                 stretch_duration_minutes: h["stretch_duration_minutes"]
+               }
+             end),
+             price_total_cents: v["price_total_cents"],
+             travel_fee_included:
+               Map.get(v, "travel_fee_included", true)
+           }}
+        end)
+        |> Map.new()
+
+      _ ->
+        nil
+    end
+  end
+
+if is_map(couples_offers) do
+  config :tymeslot, :couples_offers, couples_offers
+end
