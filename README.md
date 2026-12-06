@@ -19,6 +19,8 @@ GNU Affero General Public License v3.0 (§13).
   3. `runtime-delta.crlf.txt` — a 43-line block appended to
      `config/runtime.exs` (couples offers catalog + internal API token
      configuration).
+  4. `stretch-guard.patch` — an additional correction patch layered on top
+     of the r1 sources (see "Corresponding image" below).
 
 Every file's sha256 is pinned in `MANIFEST.sha256`:
 
@@ -43,6 +45,16 @@ This source corresponds to the production image
 `tymeslot:t50c-ext-b1-1.48.0-r1` (Docker image id
 `sha256:90393db425a3b1e3de7e28ce042e6195862c8f3d9a5b6e0ca0e2ea4a8654dd76`,
 built 2026-12-06 from exactly these sources).
+
+### Corrected image (r2-sg1)
+
+This repository also corresponds to the corrected image
+`tymeslot:t50c-ext-b1-1.48.0-r2-sg1` (Docker image id
+`sha256:a1ea395c73eaad1c760a600a5b9dc5ede06f60d82840d96c5d2d5a089aa2ebf5`).
+That image is exactly this published bundle tree plus `stretch-guard.patch`.
+To build it: apply `stretch-guard.patch` to the bundle source tree, then run
+`bash build-couples-image.sh` with the
+`COUPLES_IMAGE_TAG=tymeslot:t50c-ext-b1-1.48.0-r2-sg1` override.
 
 ## License
 

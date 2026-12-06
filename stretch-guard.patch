@@ -1,0 +1,46 @@
+--- a/lib/tymeslot/bookings/couples.ex
++++ b/lib/tymeslot/bookings/couples.ex
+@@ -176,10 +176,8 @@
+   defp validate_key(_input), do: {:error, :invalid_idempotency_key}
+ 
+   defp validate_semantics(input, offer) do
+-    host_keys = Enum.map(offer.hosts, & &1.key)
+-
+     with :ok <- validate_guests(input),
+-         :ok <- validate_stretch(input, host_keys),
++         :ok <- validate_stretch(input, offer.hosts),
+          :ok <- validate_attendee(input) do
+       validate_timezone(input)
+     end
+@@ -205,17 +203,24 @@
+   defp one_valid_guest?([guest]), do: valid_person?(guest)
+   defp one_valid_guest?(_guests), do: false
+ 
+-  # The stretch applies to one host's session only when a single guest
+-  # attends; two guests always book the base lengths.
+-  defp validate_stretch(%{guest_count: 2, stretch_recipient: nil}, _host_keys), do: :ok
+-  defp validate_stretch(%{guest_count: 1, stretch_recipient: nil}, _host_keys), do: :ok
++  # A stretch request is accepted only when a single guest attends and the
++  # offer actually defines a longer stretch; base-only offers reject it.
++  defp validate_stretch(%{guest_count: 2, stretch_recipient: nil}, _hosts), do: :ok
++  defp validate_stretch(%{guest_count: 1, stretch_recipient: nil}, _hosts), do: :ok
+ 
+-  defp validate_stretch(%{guest_count: 1, stretch_recipient: key}, host_keys)
++  defp validate_stretch(%{guest_count: 1, stretch_recipient: key}, hosts)
+        when is_binary(key) do
+-    if key in host_keys, do: :ok, else: {:error, :invalid_stretch}
++    case Enum.find(hosts, &(&1[:key] == key)) do
++      %{duration_minutes: base, stretch_duration_minutes: stretch}
++      when is_integer(base) and is_integer(stretch) and stretch > base ->
++        :ok
++
++      _other ->
++        {:error, :invalid_stretch}
++    end
+   end
+ 
+-  defp validate_stretch(_input, _host_keys), do: {:error, :invalid_stretch}
++  defp validate_stretch(_input, _hosts), do: {:error, :invalid_stretch}
+ 
+   defp validate_attendee(%{attendee: attendee}) do
+     if valid_person?(attendee), do: :ok, else: {:error, :invalid_attendee}
