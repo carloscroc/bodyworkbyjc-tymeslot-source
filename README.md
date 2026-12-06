@@ -21,6 +21,8 @@ GNU Affero General Public License v3.0 (§13).
      configuration).
   4. `stretch-guard.patch` — an additional correction patch layered on top
      of the r1 sources (see "Corresponding image" below).
+  5. `tests-addendum/` — the five test files from the gate build tree,
+     published for audit completeness (see "Test suite addendum" below).
 
 Every file's sha256 is pinned in `MANIFEST.sha256`:
 
@@ -44,7 +46,10 @@ embedded-Postgres release image). Override the produced tag with
 This source corresponds to the production image
 `tymeslot:t50c-ext-b1-1.48.0-r1` (Docker image id
 `sha256:90393db425a3b1e3de7e28ce042e6195862c8f3d9a5b6e0ca0e2ea4a8654dd76`,
-built 2026-12-06 from exactly these sources).
+built 2026-12-06 from these sources). Rebuilding from the recipe reproduces
+the build trees content-identically modulo line endings (the five reconciled
+`references/` files remain byte-exact); the pinned image digest is
+therefore not byte-reproducible.
 
 ### Corrected image (r2-sg1)
 
@@ -55,6 +60,24 @@ That image is exactly this published bundle tree plus `stretch-guard.patch`.
 To build it: apply `stretch-guard.patch` to the bundle source tree, then run
 `bash build-couples-image.sh` with the
 `COUPLES_IMAGE_TAG=tymeslot:t50c-ext-b1-1.48.0-r2-sg1` override.
+
+## Test suite addendum
+
+The gate build tree also contains five test files. They are not needed to
+generate or run the image (`build-couples-image.sh` ignores this directory);
+they are published under `tests-addendum/` for audit completeness, as
+byte-exact sha256-pinned copies from the build tree:
+
+    tests-addendum/test/tymeslot/bookings/couples_concurrency_test.exs
+    tests-addendum/test/tymeslot/bookings/couples_idempotency_recovery_test.exs
+    tests-addendum/test/tymeslot/bookings/couples_pair_reservation_test.exs
+    tests-addendum/test/tymeslot_web/internal_api/couples_endpoint_auth_test.exs
+    tests-addendum/test/tymeslot_web/internal_api/couples_stretch_guard_test.exs
+
+`couples_stretch_guard_test.exs` is the red/green evidence test for the 422
+`invalid_stretch` correction carried by `stretch-guard.patch`. To run them,
+copy `tests-addendum/test/` over the assembled source tree's `test/`
+directory (paths mirror the source tree) and run `mix test`.
 
 ## License
 
