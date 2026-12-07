@@ -23,6 +23,9 @@ GNU Affero General Public License v3.0 (§13).
      of the r1 sources (see "Corresponding image" below).
   5. `tests-addendum/` — the five test files from the gate build tree,
      published for audit completeness (see "Test suite addendum" below).
+  6. `cascade-b2.patch` — couples cancel-cascade fix (t_de1bfe12 lineage),
+     applied optionally with `COUPLES_APPLY_CASCADE=1` for the
+     corrected/combined image line.
 
 Every file's sha256 is pinned in `MANIFEST.sha256`:
 
@@ -72,6 +75,25 @@ bundle tree plus `stretch-guard.patch`, normalized to LF. To build it: apply
 `stretch-guard.patch` to the bundle source tree, then run
 `bash build-couples-image.sh` with the
 `COUPLES_IMAGE_TAG=tymeslot:t50c-ext-b1-1.48.0-r3-sg1` override.
+
+### Combined image (r4-sg1)
+
+`tymeslot:t50c-ext-b1-1.48.0-r4-sg1` is ONE image carrying BOTH fixes: the
+LF-clean email beams (the canonical LF-forced recipe documented above) and
+the couples cancel-cascade code (`cascade-b2.patch`, t_de1bfe12 lineage —
+cancelling either leg of a couples pair now cascades to both legs and
+writes the couples_bookings envelope; single-meeting cancel surfaces and
+external calendar deletion converge on the paired primitive). Build it with:
+
+    COUPLES_IMAGE_TAG=tymeslot:t50c-ext-b1-1.48.0-r4-sg1 COUPLES_APPLY_STRETCH_GUARD=1 COUPLES_APPLY_CASCADE=1 bash build-couples-image.sh
+
+The Docker image id is recorded in `REBASE-DECISIONS.md` post-build
+(deploy-engineer fills in the measured id there after building).
+
+Host-gate evidence on the assembled LF tree: the cascade regression suite
+passes 6/6, the couples set passes 61/61, and format deviations are
+identical to the reviewed baseline (`lib/tymeslot/bookings/cancel.ex` in
+its LF form is formatter-clean).
 
 ## Test suite addendum
 

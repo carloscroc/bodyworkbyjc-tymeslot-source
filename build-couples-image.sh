@@ -9,6 +9,13 @@
 #
 # Resulting tag: tymeslot:t50c-ext-b1-1.48.0-r1 (default; override with COUPLES_IMAGE_TAG=<repo:tag>).
 #
+# Corrected/combined image (r4-sg1) — optional flag-gated layers:
+#   COUPLES_APPLY_STRETCH_GUARD=1  apply stretch-guard.patch (hash-pinned)
+#   COUPLES_APPLY_CASCADE=1        apply cascade-b2.patch (hash-pinned; LF-normalized)
+# Combined-image build line:
+#   COUPLES_IMAGE_TAG=tymeslot:t50c-ext-b1-1.48.0-r4-sg1 COUPLES_APPLY_STRETCH_GUARD=1 COUPLES_APPLY_CASCADE=1 bash build-couples-image.sh
+# With neither flag set the recipe is exactly the r1 default below.
+#
 # AGPL-3.0: the built image is a modified work of AGPL software. Serving
 # network traffic triggers AGPL §13 corresponding-source from the FIRST
 # served request, so this script, tymeslot-internal-api.patch, couples-b1.diff,
@@ -136,12 +143,57 @@ LAST5="$(tail -c 5 "$BUILD_DIR/src/config/runtime.exs" | od -An -tx1 | tr -d ' \
 LINES="$(awk 'END{print NR}' "$BUILD_DIR/src/config/runtime.exs")"
 [ "$LINES" = "974" ] || fail "runtime.exs has $LINES lines, expected 974"
 
+# ---- optional layers (r4-sg1 combined image) — no effect unless flagged ----
+if [ "${COUPLES_APPLY_STRETCH_GUARD:-0}" = "1" ]; then
+  echo "==> applying stretch-guard.patch (COUPLES_APPLY_STRETCH_GUARD=1)"
+  check_hash "$SCRIPT_DIR_NATIVE/stretch-guard.patch" \
+    9905a258e403af4ce5a4f308e5ad2f42e1c017a5537176f2c5dd18e039d0e76c
+  git -C "$BUILD_DIR/src" -c core.autocrlf=false apply --whitespace=nowarn \
+    "$SCRIPT_DIR_NATIVE/stretch-guard.patch"
+fi
+if [ "${COUPLES_APPLY_CASCADE:-0}" = "1" ]; then
+  echo "==> applying cascade-b2.patch (COUPLES_APPLY_CASCADE=1)"
+  check_hash "$SCRIPT_DIR_NATIVE/cascade-b2.patch" \
+    3d640acf902da1b6c08f968cddae7f2eac41d848558882da6fe46ed1f902c1c6
+  # This host runs core.autocrlf=true globally and `git apply` smudges LF→CRLF
+  # on write; the corrected-image line is LF-canonical, so normalize the three
+  # touched files to LF right after the apply and assert they are CR-free.
+  git -C "$BUILD_DIR/src" -c core.autocrlf=false apply --whitespace=nowarn \
+    "$SCRIPT_DIR_NATIVE/cascade-b2.patch"
+  sed -i 's/\r$//' \
+    "$BUILD_DIR/src/lib/tymeslot/bookings/cancel.ex" \
+    "$BUILD_DIR/src/lib/tymeslot/bookings/couples.ex" \
+    "$BUILD_DIR/src/test/tymeslot/bookings/couples_cascade_test.exs"
+  for f in lib/tymeslot/bookings/cancel.ex \
+           lib/tymeslot/bookings/couples.ex \
+           test/tymeslot/bookings/couples_cascade_test.exs; do
+    if grep -q $'\r' "$BUILD_DIR/src/$f"; then
+      fail "CRLF still present in $f after LF normalization"
+    fi
+  done
+fi
+
 echo "==> verifying email sources are LF-only"
 # CRLF in the email sources would put \r\n inside the Elixir heredoc literals
 # (e.g. Frame.wrap's MJML scaffold), which the pinned mrml 6.0.1 tokenizer
 # rejects — root cause of the 2026-12-07 t_c690450f email outage.
 if grep -rlI $'\r' "$BUILD_DIR/src/lib/tymeslot/emails" >/dev/null 2>&1; then
   fail "CRLF found in email sources — MJML heredocs would crash mrml (root cause of the 2026-12-07 t_c690450f email outage)"
+fi
+# Cascade-touched sources must also be CR-free — flag-gated on
+# COUPLES_APPLY_CASCADE because the as-built r1 lineage carries couples.ex
+# as CRLF (delivered inside couples-b1.diff); only the cascade line
+# normalizes it. The post-normalization assertion inside the
+# COUPLES_APPLY_CASCADE block above already guarantees LF for the r4 build.
+if [ "${COUPLES_APPLY_CASCADE:-0}" = "1" ]; then
+  for f in lib/tymeslot/bookings/cancel.ex \
+           lib/tymeslot/bookings/couples.ex \
+           test/tymeslot/bookings/couples_cascade_test.exs; do
+    [ -f "$BUILD_DIR/src/$f" ] || continue
+    if grep -qI $'\r' "$BUILD_DIR/src/$f"; then
+      fail "CRLF found in $f — cascade sources must be LF-canonical"
+    fi
+  done
 fi
 
 echo "==> docker build ($IMAGE)"

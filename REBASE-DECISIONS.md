@@ -184,3 +184,69 @@ before `docker build`, that no file under
 with `CRLF found in email sources — MJML heredocs would crash mrml (root
 cause of the 2026-12-07 t_c690450f email outage)`. This is step 6 of
 "Reproducing the tree" above.
+
+## Addendum — Combined image r4-sg1 (2026-12-07, t_c690450f rework)
+
+### Decision
+
+ONE combined image — the canonical LF recipe + `stretch-guard.patch` +
+`cascade-b2.patch` — instead of sequencing r3-sg1 into production and
+re-adding the cascade code later. (Review round 1 DEFECT 1; owner-approved
+preferred option.) Sequencing would either leave the cascade fix silently
+reverted (swapping in r3-sg1, which lacks it) or require a second
+contamination-prone hand-edit later; the combined line produces one image
+that has both fixes from the canonical recipe.
+
+### Patch provenance
+
+`cascade-b2.patch` carries the t_de1bfe12 couples cancel-cascade fix
+(OpenCode-authored, worker-verified in t_de1bfe12: regression suite red
+3/6 → green 6/6, couples set 61/61, zero-regression preservation diff).
+It was re-proven on the LF form in t_c690450f's host gate: cascade
+regression 6/6, couples set 61/61, format deviations byte-identical to the
+reviewed baseline — and the LF form of `cancel.ex` is formatter-clean
+whereas the lineage CRLF form was not.
+
+Scope of the patch: `lib/tymeslot/bookings/cancel.ex` (`parent_for_meeting/1`
+usage in pair routing in `execute/2` and `execute_external/1`, after
+unchanged policy validation), `lib/tymeslot/bookings/couples.ex`
+(`parent_for_meeting/1`), and the new regression suite
+`test/tymeslot/bookings/couples_cascade_test.exs` (6 tests).
+
+### EOL semantics
+
+`cascade-b2.patch` is all-LF against the canonical LF tree. The script
+applies it with `git -c core.autocrlf=false` and then normalizes the three
+touched files to LF — necessary because this host runs `core.autocrlf=true`
+globally and `git apply` would otherwise smudge LF→CRLF on write. In the
+b2 source tree `cancel.ex` was kept CRLF (lineage convention); the
+canonical bundle line keeps it LF — content-equal modulo EOL.
+
+### Scope / scope-proof
+
+- vs the r2-sg1 tree, exactly 3 files differ — the cascade scope above.
+- The assembled LF tree is content-equal modulo EOL to the b2-verified tree
+  over `lib/`, `config/`, `test/`.
+- The 5 test-only extras in the b2 tree are exactly the published
+  `tests-addendum/` copies.
+- The lineage `mix.lock` differs from the canonical upstream lock ONLY by
+  CRLF line endings — same 100 pins.
+
+### Expected image verification (coordinator)
+
+- Frame/Stage email beams LF-clean (as in r3-sg1).
+- `Elixir.Tymeslot.Bookings.Cancel.beam` and `Elixir.Tymeslot.Bookings.Couples.beam`
+  carry `cancel_pair_or_meeting` / `cancel_external_pair_or_meeting` /
+  `parent_for_meeting`.
+- Full `ebin` diff vs r3-sg1 must be EXACTLY those two beams.
+
+Docker image id: (recorded post-build)
+
+### Fresh-clone byte fidelity
+
+`.gitattributes` now disables all EOL conversion (`* -text`), so a fresh
+clone on any platform checks out byte-identical to the committed blobs and
+`sha256sum -c MANIFEST.sha256` verifies (and rebuilds) byte-exactly. The
+intentionally-CRLF committed blobs (`runtime-delta.crlf.txt`, the
+`references/` as-built copies) are unaffected — `-text` preserves their
+committed bytes as-is.

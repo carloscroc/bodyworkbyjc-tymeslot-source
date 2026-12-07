@@ -1,0 +1,2002 @@
+diff --git a/lib/tymeslot/bookings/cancel.ex b/lib/tymeslot/bookings/cancel.ex
+index 1167238..1363f69 100644
+--- a/lib/tymeslot/bookings/cancel.ex
++++ b/lib/tymeslot/bookings/cancel.ex
+@@ -7,6 +7,8 @@ defmodule Tymeslot.Bookings.Cancel do
+   require Logger
+ 
+   alias Tymeslot.Availability
++  alias Tymeslot.Bookings.Couples
++  alias Tymeslot.Bookings.Couples.Parent
+   alias Tymeslot.Bookings.Policy
+   alias Tymeslot.BookingSeries
+   alias Tymeslot.BookingSeries.Approval, as: SeriesApproval
+@@ -70,7 +72,7 @@ defmodule Tymeslot.Bookings.Cancel do
+     case validate_cancellation(meeting, opts) do
+       :ok ->
+         meeting
+-        |> execute_permitted(Keyword.get(opts, :announce, true))
++        |> cancel_pair_or_meeting(opts)
+         |> close_series(Keyword.get(opts, :close_series, true))
+ 
+       {:error, reason} ->
+@@ -98,6 +100,47 @@ defmodule Tymeslot.Bookings.Cancel do
+   @spec announce(Meeting.t()) :: :ok
+   def announce(%Meeting{} = meeting), do: send_cancellation_notifications(meeting)
+ 
++  # One couples reservation is one appointment delivered by two hosts: the
++  # pair's two meetings are legs of a single booking, not two independent
++  # ones. Cancelling a leg alone would strand the sibling host with a
++  # phantom booking (one calendar freed, the other still blocked) and, once
++  # both legs were separately cancelled, leave the `couples_bookings`
++  # envelope reading `reserved` forever. A leg therefore routes into the
++  # paired primitive `Couples.cancel/1`, which cancels both legs, enqueues
++  # both provider deletions and writes the envelope in one transaction. The
++  # policy refusals above have already run, so a couples leg is refused
++  # exactly where a solo meeting would be.
++  defp cancel_pair_or_meeting(meeting, opts) do
++    case Couples.parent_for_meeting(meeting.id) do
++      %Parent{} = parent -> cancel_couples_pair(meeting, parent.id)
++      nil -> execute_permitted(meeting, Keyword.get(opts, :announce, true))
++    end
++  end
++
++  # The external path makes the same pairing decision, after the
++  # `expects_calendar_event?` guard: that guard alone decides whether the
++  # triggering leg expects a provider event at all.
++  defp cancel_external_pair_or_meeting(meeting) do
++    case Couples.parent_for_meeting(meeting.id) do
++      %Parent{} = parent -> cancel_couples_pair(meeting, parent.id)
++      nil -> auto_cancel_external(meeting)
++    end
++  end
++
++  defp cancel_couples_pair(meeting, parent_id) do
++    Logger.info("Cancelling couples pair for one cancelled leg",
++      meeting_id: meeting.id,
++      parent_id: parent_id
++    )
++
++    # `announce` is deliberately not forwarded: Couples.cancel/1 owns the
++    # notifications for BOTH legs after the paired commit.
++    case Couples.cancel(parent_id) do
++      {:ok, _envelope} -> MeetingQueries.get_meeting(meeting.id)
++      {:error, reason} -> {:error, reason}
++    end
++  end
++
+   # A held request is not a confirmed booking being called off — it is the
+   # invitee withdrawing before the host ever agreed to it. That transition
+   # belongs to `Approval`, which guards it against the same race an approval,
+@@ -218,7 +261,7 @@ defmodule Tymeslot.Bookings.Cancel do
+   def execute_external(%Meeting{} = meeting) do
+     if MeetingState.expects_calendar_event?(meeting) do
+       meeting
+-      |> auto_cancel_external()
++      |> cancel_external_pair_or_meeting()
+       |> close_series(true)
+     else
+       Logger.info("Skipping auto-cancel for externally deleted meeting",
+diff --git a/lib/tymeslot/bookings/couples.ex b/lib/tymeslot/bookings/couples.ex
+index bcde9e3..8c5094b 100644
+--- a/lib/tymeslot/bookings/couples.ex
++++ b/lib/tymeslot/bookings/couples.ex
+@@ -1,794 +1,808 @@
+-defmodule Tymeslot.Bookings.Couples do
+-  @moduledoc """
+-  The B1 scheduler-side paired reservation primitive.
+-
+-  One couples reservation is one host pair (two organizers) booked for one
+-  instant. This module owns the atomic reservation, its durable idempotency,
+-  the paired cancellation and the per-host calendar-sync status.
+-
+-  ## Atomicity and the locks
+-
+-  Cheap validation runs first; then, inside a single `Repo.transaction`:
+-
+-  1. a durable intent row claims the idempotency key (the unique index
+-     arbitrates concurrent claims — see `BookingIntent`);
+-  2. both organizers' schedule locks are taken in ascending organizer-id
+-     order, so opposing submissions serialize instead of deadlocking;
+-  3. each host's booking limits and conflicts are re-checked under the
+-     locks (`Scheduling.create_meeting_conflict_checked_in_tx/2`, the
+-     transaction-aware form of the ordinary booking's conflict-checked
+-     write) and the meeting, its guests, its calendar job and the coupled
+-     parent row are written — or nothing is.
+-
+-  Either host failing rolls back both meetings, both jobs, the parent and
+-  the intent claim: competing customers for either overlapping host interval
+-  cannot both commit.
+-
+-  ## Honest boundaries
+-
+-  - The fresh external-calendar reads before the transaction are advisory:
+-    a provider change can still race the check. Per the owner policy, a
+-    clash, an incomplete read, a timeout or any other unverifiable result
+-    refuses the pair (fail closed) — but this does not reserve provider
+-    resources, and delivery is never atomic with the commit.
+-  - Provider delivery is the persisted Oban jobs the transaction commits.
+-    Per-host sync status (`calendar_sync`) reads durable state: the meeting's
+-    provider event mapping and the job rows. A failed host is an operator
+-    repair (`retry_failed_sync/2`), not a rollback.
+-  - Cancellation is paired and idempotent in the local transaction; provider
+-    deletions are asynchronous per host and can partially fail. Nothing here
+-    claims atomic external delivery or deletion.
+-
+-  ## Zero cost
+-
+-  Price metadata comes from the server-owned catalog and is display only:
+-  `amount_charged_cents` is always 0 and no payment flow is ever started.
+-  """
+-
+-  require Logger
+-
+-  import Ecto.Query, only: [from: 2]
+-
+-  alias Ecto.Changeset
+-  alias Tymeslot.Availability
+-  alias Tymeslot.Availability.Schedules
+-  alias Tymeslot.Bookings.Activation
+-  alias Tymeslot.Bookings.CalendarCheck
+-  alias Tymeslot.Bookings.CalendarJobs
+-  alias Tymeslot.Bookings.BuildParams
+-  alias Tymeslot.Bookings.Cancel
+-  alias Tymeslot.Bookings.Create.Persist
+-  alias Tymeslot.Bookings.Couples.BookingIntent
+-  alias Tymeslot.Bookings.Couples.Catalog
+-  alias Tymeslot.Bookings.Couples.Intent
+-  alias Tymeslot.Bookings.Couples.Parent
+-  alias Tymeslot.Bookings.MeetingAttributes
+-  alias Tymeslot.Bookings.ScheduleCheck
+-  alias Tymeslot.Bookings.Validation
+-  alias Tymeslot.Clock
+-  alias Tymeslot.Integrations.Calendar.CalendarEventScheduler
+-  alias Tymeslot.Meetings.MeetingConflictQueries
+-  alias Tymeslot.Meetings.MeetingSchema
+-  alias Tymeslot.Meetings.MeetingTransitionQueries
+-  alias Tymeslot.Meetings.Scheduling
+-  alias Tymeslot.MeetingTypes
+-  alias Tymeslot.Repo
+-  alias Tymeslot.Timezones
+-  alias UUID
+-
+-  @cancellation_reason "Cancelled as part of a couples reservation"
+-
+-  @job_pending_states ["available", "scheduled", "executing", "retryable", "snoozed"]
+-
+-  @type person :: %{optional(String.t()) => String.t()}
+-
+-  @type create_input :: %{
+-          required(:idempotency_key) => String.t(),
+-          required(:offer_key) => String.t(),
+-          required(:starts_at) => DateTime.t(),
+-          required(:user_timezone) => String.t(),
+-          optional(:guest_count) => 1 | 2,
+-          optional(:stretch_recipient) => String.t() | nil,
+-          required(:attendee) => person(),
+-          optional(:guests) => [person()]
+-        }
+-
+-  # ---------------------------------------------------------------------------
+-  # Reservation
+-  # ---------------------------------------------------------------------------
+-
+-  @doc """
+-  Reserves both hosts for one instant, atomically and idempotently.
+-
+-  Returns `{:ok, envelope}` — `envelope["idempotent_replay"]` is true when a
+-  previous identical request's committed outcome is re-read from the ledger —
+-  or `{:error, reason}`: `:idempotency_conflict`, `:slot_taken`,
+-  `:availability_unverifiable`, `:booking_limit_reached`, `:booking_window`,
+-  `:invalid_starts_at`, `:invalid_offer`, `:invalid_idempotency_key`,
+-  `:invalid_guests`, `:invalid_stretch`, `:invalid_attendee`,
+-  `:invalid_timezone`, `:intent_unresolved` or `:database_error`.
+-
+-  A committed ledger entry answers before any occupancy-dependent check: a
+-  replay is replayed and a changed intent conflicts whether or not the slot
+-  is free now. (The in-transaction claim remains the arbitration point for
+-  concurrent requests.)
+-  """
+-  @spec create(create_input()) :: {:ok, map()} | {:error, atom()}
+-  def create(input) when is_map(input) do
+-    with :ok <- validate_key(input),
+-         {:ok, offer} <- Catalog.resolve(input.offer_key),
+-         :ok <- validate_semantics(input, offer) do
+-      hash = Intent.hash_of(Intent.canonical_intent(input))
+-
+-      case unlocked_ledger_lookup(input.idempotency_key, hash) do
+-        {:replay, intent} ->
+-          {:ok, Map.put(intent.response, "idempotent_replay", true)}
+-
+-        {:error, :idempotency_conflict} ->
+-          {:error, :idempotency_conflict}
+-
+-        nil ->
+-          with {:ok, plan} <- resolve_plan(offer, input),
+-               :ok <- validate_times(plan, input),
+-               :ok <- strict_calendar_probe(plan, input) do
+-            reserve(plan, input, hash)
+-          else
+-            {:error, reason} -> {:error, reason}
+-          end
+-      end
+-    else
+-      {:error, reason} -> {:error, reason}
+-    end
+-  rescue
+-    error ->
+-      Logger.error("Couples reservation failed: " <> Exception.format(:error, error, __STACKTRACE__))
+-
+-      {:error, :database_error}
+-  end
+-
+-  # Advisory read of the ledger before any slot work: committed outcomes
+-  # replay and conflicting intents refuse without needing the slot to be
+-  # free. The claim inside the reservation transaction remains the authority
+-  # when this unlocked read races a concurrent request.
+-  defp unlocked_ledger_lookup(key, hash) do
+-    case Repo.get_by(BookingIntent, key: key) do
+-      %BookingIntent{state: :committed, response: response, intent_hash: intent_hash} ->
+-        cond do
+-          intent_hash != hash -> {:error, :idempotency_conflict}
+-          is_map(response) -> {:replay, %BookingIntent{response: response}}
+-          true -> nil
+-        end
+-
+-      %BookingIntent{intent_hash: intent_hash} when intent_hash != hash ->
+-        {:error, :idempotency_conflict}
+-
+-      _uncommitted_or_absent ->
+-        nil
+-    end
+-  end
+-
+-  # Cheap validations -------------------------------------------------------------
+-
+-  defp validate_key(%{idempotency_key: key}) when is_binary(key) do
+-    if byte_size(key) in 16..128, do: :ok, else: {:error, :invalid_idempotency_key}
+-  end
+-
+-  defp validate_key(_input), do: {:error, :invalid_idempotency_key}
+-
+-  defp validate_semantics(input, offer) do
+-    with :ok <- validate_guests(input),
+-         :ok <- validate_stretch(input, offer.hosts),
+-         :ok <- validate_attendee(input) do
+-      validate_timezone(input)
+-    end
+-  end
+-
+-  defp validate_guests(%{guest_count: guest_count} = input) when guest_count in [1, 2] do
+-    guests = Map.get(input, :guests, [])
+-
+-    cond do
+-      guest_count == 1 and guests != [] ->
+-        {:error, :invalid_guests}
+-
+-      guest_count == 2 and not one_valid_guest?(guests) ->
+-        {:error, :invalid_guests}
+-
+-      true ->
+-        :ok
+-    end
+-  end
+-
+-  defp validate_guests(_input), do: {:error, :invalid_guests}
+-
+-  defp one_valid_guest?([guest]), do: valid_person?(guest)
+-  defp one_valid_guest?(_guests), do: false
+-
+-  # A stretch request is accepted only when a single guest attends and the
+-  # offer actually defines a longer stretch; base-only offers reject it.
+-  defp validate_stretch(%{guest_count: 2, stretch_recipient: nil}, _hosts), do: :ok
+-  defp validate_stretch(%{guest_count: 1, stretch_recipient: nil}, _hosts), do: :ok
+-
+-  defp validate_stretch(%{guest_count: 1, stretch_recipient: key}, hosts)
+-       when is_binary(key) do
+-    case Enum.find(hosts, &(&1[:key] == key)) do
+-      %{duration_minutes: base, stretch_duration_minutes: stretch}
+-      when is_integer(base) and is_integer(stretch) and stretch > base ->
+-        :ok
+-
+-      _other ->
+-        {:error, :invalid_stretch}
+-    end
+-  end
+-
+-  defp validate_stretch(_input, _hosts), do: {:error, :invalid_stretch}
+-
+-  defp validate_attendee(%{attendee: attendee}) do
+-    if valid_person?(attendee), do: :ok, else: {:error, :invalid_attendee}
+-  end
+-
+-  defp validate_attendee(_input), do: {:error, :invalid_attendee}
+-
+-  defp validate_timezone(%{user_timezone: tz}) do
+-    case Timezones.validate(tz) do
+-      {:ok, _tz} -> :ok
+-      {:error, _message} -> {:error, :invalid_timezone}
+-    end
+-  end
+-
+-  defp validate_timezone(_input), do: {:error, :invalid_timezone}
+-
+-  defp valid_person?(%{"name" => name, "email" => email})
+-       when is_binary(name) and is_binary(email) do
+-    String.trim(name) != "" and String.contains?(email, "@") and
+-      not String.contains?(email, " ") and byte_size(email) <= 254
+-  end
+-
+-  defp valid_person?(_person), do: false
+-
+-  # Server-side plan resolution: both types must be active for their hosts.
+-  defp resolve_plan(offer, input) do
+-    hosts =
+-      Enum.map(offer.hosts, fn host ->
+-        case MeetingTypes.get_meeting_type(host.meeting_type_id, host.organizer_user_id) do
+-          %{is_active: true} = type ->
+-            guest_count = Map.get(input, :guest_count, 1)
+-            duration = duration_for_host(host, guest_count, input[:stretch_recipient])
+-
+-            {:ok, Map.merge(host, %{type: type, duration_minutes: duration})}
+-
+-          _other ->
+-            {:error, :invalid_offer}
+-        end
+-      end)
+-
+-    if Enum.all?(hosts, &match?({:ok, _}, &1)) do
+-      {:ok,
+-       %{
+-         offer_key: input.offer_key,
+-         hosts: Enum.map(hosts, &elem(&1, 1)),
+-         price_total_cents: offer.price_total_cents,
+-         travel_fee_included: Map.get(offer, :travel_fee_included, true)
+-       }}
+-    else
+-      {:error, :invalid_offer}
+-    end
+-  end
+-
+-  defp duration_for_host(host, 2, _stretch), do: host.duration_minutes
+-
+-  defp duration_for_host(host, 1, stretch_recipient),
+-    do: if(stretch_recipient == host.key, do: host.stretch_duration_minutes, else: host.duration_minutes)
+-
+-  # Per-host cheap time validation before any lock is taken.
+-  defp validate_times(plan, input) do
+-    Enum.reduce_while(plan.hosts, :ok, fn host, :ok ->
+-      config = Schedules.booking_config(host.organizer_user_id, host.type)
+-
+-      case Validation.validate_booking_time(input.starts_at, config) do
+-        :ok ->
+-          case slot_on_schedule(host, input) do
+-            :ok -> {:cont, :ok}
+-            {:error, _reason} -> {:halt, {:error, :slot_taken}}
+-          end
+-
+-        {:error, :in_past} ->
+-          {:halt, {:error, :invalid_starts_at}}
+-
+-        {:error, _too_soon_or_far} ->
+-          {:halt, {:error, :booking_window}}
+-      end
+-    end)
+-  end
+-
+-  defp slot_on_schedule(host, input) do
+-    date = DateTime.shift_zone!(input.starts_at, input.user_timezone) |> DateTime.to_date()
+-
+-    ScheduleCheck.validate_slot_on_schedule(
+-      date,
+-      input.starts_at,
+-      host.duration_minutes,
+-      input.user_timezone,
+-      Schedules.booking_config(host.organizer_user_id, host.type),
+-      host.organizer_user_id
+-    )
+-  end
+-
+-  # The external-calendar precondition: fresh reads for BOTH hosts, refused
+-  # closed on anything the check cannot verify. These reads are advisory —
+-  # they reserve nothing at the provider — and a provider change can still
+-  # race between check and delivery.
+-  defp strict_calendar_probe(plan, input) do
+-    Enum.reduce_while(plan.hosts, :ok, fn host, :ok ->
+-      slot = %{
+-        start_datetime: input.starts_at,
+-        end_datetime: DateTime.add(input.starts_at, host.duration_minutes * 60, :second),
+-        organizer_user_id: host.organizer_user_id
+-      }
+-
+-      config = Schedules.booking_config(host.organizer_user_id, host.type)
+-
+-      case CalendarCheck.probe(slot, config) do
+-        :ok ->
+-          {:cont, :ok}
+-
+-        {:error, :slot_unavailable} ->
+-          Logger.info("Couples reservation refused: external calendar clash",
+-            organizer_user_id: host.organizer_user_id
+-          )
+-
+-          {:halt, {:error, :slot_taken}}
+-
+-        {:error, reason} ->
+-          Logger.warning("Couples reservation refused: availability unverifiable",
+-            organizer_user_id: host.organizer_user_id,
+-            reason: inspect(reason)
+-          )
+-
+-          {:halt, {:error, :availability_unverifiable}}
+-      end
+-    end)
+-  end
+-
+-  # The atomic reservation -------------------------------------------------------
+-
+-  defp reserve(plan, input, hash) do
+-    case Repo.transaction(fn ->
+-           intent = claim_intent!(input.idempotency_key, hash)
+-
+-           # Deterministic ascending organizer-id lock order: opposing
+-           # submissions queue on the same first lock instead of deadlocking.
+-           [first, second] = Enum.sort_by(plan.hosts, & &1.organizer_user_id)
+-           :ok = MeetingConflictQueries.lock_organizer_schedule(first.organizer_user_id)
+-           :ok = MeetingConflictQueries.lock_organizer_schedule(second.organizer_user_id)
+-
+-           {meeting_a, pending_a} = reserve_host(first, input)
+-           {meeting_b, pending_b} = reserve_host(second, input)
+-
+-           [low, high] = Enum.sort([meeting_a.id, meeting_b.id])
+-           by_id = %{meeting_a.id => meeting_a, meeting_b.id => meeting_b}
+-
+-           parent =
+-             %Parent{}
+-             |> Parent.changeset(%{
+-               intent_key: input.idempotency_key,
+-               offer_key: plan.offer_key,
+-               status: :reserved,
+-               price_total_cents: plan.price_total_cents,
+-               travel_fee_included: plan.travel_fee_included,
+-               amount_charged_cents: 0,
+-               first_organizer_user_id: by_id[low].organizer_user_id,
+-               second_organizer_user_id: by_id[high].organizer_user_id,
+-               first_meeting_id: low,
+-               second_meeting_id: high
+-             })
+-             |> Repo.insert!()
+-
+-           envelope = %{"status" => "reserved_calendar_sync_pending"}
+-           envelope = Map.merge(envelope, envelope_body(parent, [meeting_a, meeting_b]))
+-
+-           intent
+-           |> Changeset.change(state: :committed, parent_id: parent.id, response: envelope)
+-           |> Repo.update!()
+-
+-           %{
+-             parent: parent,
+-             meetings: [meeting_a, meeting_b],
+-             envelope: envelope,
+-             pendings: [pending_a, pending_b]
+-           }
+-         end) do
+-      {:ok, result} ->
+-        Enum.each(result.meetings, &Availability.changed(&1.organizer_user_id))
+-        Enum.each(result.pendings, &Activation.after_commit/1)
+-        {:ok, Map.put(result.envelope, "idempotent_replay", false)}
+-
+-      {:error, {:replay, intent}} ->
+-        {:ok, Map.put(intent.response, "idempotent_replay", true)}
+-
+-      {:error, {:idempotency_conflict, _key}} ->
+-        {:error, :idempotency_conflict}
+-
+-      {:error, reason} ->
+-        {:error, normalize_error(reason)}
+-    end
+-  end
+-
+-  defp normalize_error({:too_soon, _}), do: :booking_window
+-  defp normalize_error(:time_conflict), do: :slot_taken
+-  defp normalize_error(:off_schedule), do: :slot_taken
+-  defp normalize_error(reason) when is_atom(reason), do: reason
+-  defp normalize_error(_other), do: :database_error
+-
+-  # The claim is the arbitration point: the unique index blocks a concurrent
+-  # same-key insert until the first holder settles, then this transaction
+-  # reads the settled row. Committed + same hash replays; committed + other
+-  # hash conflicts; anything else fails closed rather than re-creating.
+-  defp claim_intent!(key, hash, retried? \\ false)
+-
+-  defp claim_intent!(key, hash, false) do
+-    changeset = BookingIntent.changeset(%BookingIntent{}, %{key: key, intent_hash: hash, state: :in_progress})
+-
+-    # A failing INSERT leaves the whole transaction in an aborted state, so
+-    # the claim is fenced with its own savepoint: the read-back that
+-    # classifies the collision needs the transaction alive.
+-    Repo.query!("SAVEPOINT couples_intent_claim")
+-
+-    case Repo.insert(changeset) do
+-      {:ok, intent} ->
+-        Repo.query!("RELEASE SAVEPOINT couples_intent_claim")
+-        intent
+-
+-      {:error, changeset} ->
+-        Repo.query!("ROLLBACK TO SAVEPOINT couples_intent_claim")
+-
+-        if BookingIntent.key_taken?(changeset) do
+-          case Repo.get_by(BookingIntent, key: key) do
+-            %BookingIntent{} = existing ->
+-              cond do
+-                existing.intent_hash != hash ->
+-                  Repo.rollback({:idempotency_conflict, key})
+-
+-                existing.state == :committed ->
+-                  Repo.rollback({:replay, existing})
+-
+-                true ->
+-                  Logger.warning("Couples reservation hit an unresolved durable intent",
+-                    intent_key: key,
+-                    state: existing.state
+-                  )
+-
+-                  Repo.rollback(:intent_unresolved)
+-              end
+-
+-            # The winner rolled back between our violation and this read:
+-            # the key is free again; one retry, then give up for real.
+-            nil ->
+-              claim_intent!(key, hash, true)
+-          end
+-        else
+-          Repo.rollback(:database_error)
+-        end
+-    end
+-  end
+-
+-  defp claim_intent!(_key, _hash, true), do: Repo.rollback(:database_error)
+-
+-  defp reserve_host(host, input) do
+-    booking_data = host_booking_data(host, input)
+-    meeting_attrs = MeetingAttributes.build(BuildParams.new(booking_data))
+-
+-    with {:ok, meeting} <- create_meeting_checked(meeting_attrs),
+-         {:ok, _guests} <- Persist.create_guests(meeting, booking_data),
+-         {:ok, _job} <- CalendarJobs.schedule_job(meeting, "create"),
+-         {:ok, pending} <- Activation.activate_in_transaction(meeting, with_video_room: false) do
+-      {meeting, pending}
+-    else
+-      {:error, reason} ->
+-        Repo.rollback(normalize_error(reason))
+-    end
+-  end
+-
+-  # Runs within the caller's transaction: takes this host's schedule lock
+-  # (re-entrant — already held), re-checks limits and conflicts under it,
+-  # and inserts. Any refusal rolls the whole couples transaction back.
+-  defp create_meeting_checked(meeting_attrs) do
+-    Scheduling.create_meeting_conflict_checked_in_tx(meeting_attrs, enforce_booking_limits: true)
+-  end
+-
+-  defp host_booking_data(host, input) do
+-    %{
+-      meeting_uid: UUID.uuid4(),
+-      form_data: %{
+-        "name" => input.attendee["name"],
+-        "email" => input.attendee["email"],
+-        "message" => nil
+-      },
+-      start_datetime: input.starts_at,
+-      end_datetime: DateTime.add(input.starts_at, host.duration_minutes * 60, :second),
+-      duration_minutes: host.duration_minutes,
+-      user_timezone: input.user_timezone,
+-      organizer_user_id: host.organizer_user_id,
+-      meeting_type_id: host.meeting_type_id,
+-      meeting_type: host.type,
+-      guest_emails: guest_emails(input),
+-      custom_fields_snapshot: [],
+-      custom_field_answers: %{}
+-    }
+-  end
+-
+-  defp guest_emails(%{guest_count: 2, guests: [partner]}), do: [partner["email"]]
+-  defp guest_emails(_input), do: []
+-
+-  # ---------------------------------------------------------------------------
+-  # Status
+-  # ---------------------------------------------------------------------------
+-
+-  @doc """
+-  The current envelope of a couples reservation, by idempotency key:
+-  per-host calendar-sync status derived from durable state (provider event
+-  mappings and job rows), never from process-local caches.
+-  """
+-  @spec status(String.t()) :: map() | {:error, :not_found}
+-  def status(idempotency_key) when is_binary(idempotency_key) do
+-    case Repo.get_by(Parent, intent_key: idempotency_key) do
+-      %Parent{} = parent -> live_envelope(parent)
+-      nil -> {:error, :not_found}
+-    end
+-  end
+-
+-  @doc """
+-  The current envelope by parent id (the `couples_booking_id`).
+-  """
+-  @spec parent_status(String.t()) :: map() | {:error, :not_found}
+-  def parent_status(parent_id) do
+-    case Repo.get(Parent, parent_id) do
+-      %Parent{} = parent -> live_envelope(parent)
+-      nil -> {:error, :not_found}
+-    end
+-  end
+-
+-  # ---------------------------------------------------------------------------
+-  # Paired cancellation
+-  # ---------------------------------------------------------------------------
+-
+-  @doc """
+-  Cancels both meetings and enqueues both provider deletions in one local
+-  transaction. Idempotent: cancelling again returns the cancelled envelope
+-  without re-queueing. Provider deletion is asynchronous per host and can
+-  partially fail; `calendar_sync` per meeting reports it and
+-  `retry_failed_sync/2` re-arms a failed deletion.
+-  """
+-  @spec cancel(String.t()) :: {:ok, map()} | {:error, :not_found}
+-  def cancel(parent_id) do
+-    case Repo.get(Parent, parent_id) do
+-      %Parent{status: :cancelled} = parent ->
+-        {:ok, Map.put(live_envelope(parent), "idempotent_replay", true)}
+-
+-      %Parent{} = parent ->
+-        do_cancel(parent)
+-
+-      nil ->
+-        {:error, :not_found}
+-    end
+-  end
+-
+-  defp do_cancel(parent) do
+-    case Repo.transaction(fn ->
+-           meetings = ordered_meetings(parent)
+-           now = DateTime.truncate(Clock.utc_now(), :second)
+-
+-           Enum.each(meetings, fn meeting ->
+-             # Guarded transition: a host cancelling one meeting alone
+-             # concurrently does not fail the pair.
+-             case MeetingTransitionQueries.transition_to_cancelled(meeting.id,
+-                    cancelled_at: now,
+-                    cancellation_reason: @cancellation_reason
+-                  ) do
+-               {:ok, _meeting} -> :ok
+-               {:error, :already_cancelled} -> :ok
+-             end
+-           end)
+-
+-           Enum.each(meetings, fn meeting ->
+-             case CalendarEventScheduler.schedule_calendar_deletion(meeting.id) do
+-               {:ok, _job} -> :ok
+-               # Fail closed: the cancellation is retried whole, so both
+-               # deletion jobs are owed or neither is.
+-               {:error, reason} -> Repo.rollback({:delete_enqueue_failed, meeting.id, reason})
+-             end
+-           end)
+-
+-           parent
+-           |> Changeset.change(status: :cancelled, cancelled_at: now)
+-           |> Repo.update!()
+-         end) do
+-      {:ok, _} ->
+-        parent = Repo.reload!(parent)
+-        meetings = ordered_meetings(parent)
+-
+-        # Best-effort notifications after commit; they never fail the cancel.
+-        Enum.each(meetings, &Cancel.announce/1)
+-
+-        Availability.changed(parent.first_organizer_user_id)
+-        Availability.changed(parent.second_organizer_user_id)
+-
+-        {:ok, Map.put(live_envelope(parent), "idempotent_replay", false)}
+-
+-      {:error, reason} ->
+-        Logger.error("Couples cancellation failed", parent_id: parent.id, reason: inspect(reason))
+-
+-        {:error, :database_error}
+-    end
+-  end
+-
+-  # ---------------------------------------------------------------------------
+-  # Operator repair
+-  # ---------------------------------------------------------------------------
+-
+-  @doc """
+-  Re-arms the create job of one host whose calendar sync failed. The synced
+-  host is untouched; the provider deduplicates by the meeting's calendar UID
+-  if an event somehow already exists.
+-  """
+-  @spec retry_failed_sync(String.t(), String.t()) :: :ok | {:error, :not_found | :not_failed}
+-  def retry_failed_sync(parent_id, meeting_id) do
+-    with %Parent{} = parent <- Repo.get(Parent, parent_id),
+-         %MeetingSchema{} = meeting <- meeting_of_parent(parent, meeting_id),
+-         "failed" <- calendar_sync(parent, meeting) do
+-      {:ok, _job} = CalendarJobs.schedule_job(meeting, "create")
+-      :ok
+-    else
+-      nil -> {:error, :not_found}
+-      state when is_binary(state) -> {:error, :not_failed}
+-    end
+-  end
+-
+-  # ---------------------------------------------------------------------------
+-  # Envelope and per-host sync status
+-  # ---------------------------------------------------------------------------
+-
+-  defp live_envelope(parent) do
+-    meetings = ordered_meetings(parent)
+-
+-    %{"status" => status_word(parent)}
+-    |> Map.merge(envelope_body(parent, meetings))
+-  end
+-
+-  defp envelope_body(parent, meetings) do
+-    %{
+-      "couples_booking_id" => parent.id,
+-      "meetings" =>
+-        Enum.map(meetings, fn meeting ->
+-          %{
+-            "meeting_id" => meeting.id,
+-            "uid" => meeting.uid,
+-            "organizer_user_id" => meeting.organizer_user_id,
+-            "status" => to_string(meeting.status),
+-            "duration_minutes" => meeting.duration,
+-            "calendar_sync" => calendar_sync(parent, meeting)
+-          }
+-        end),
+-      "price" => %{
+-        "total_cents" => parent.price_total_cents,
+-        "travel_fee_included" => parent.travel_fee_included,
+-        "charged_cents" => parent.amount_charged_cents
+-      }
+-    }
+-  end
+-
+-  defp status_word(%Parent{status: :reserved}), do: "reserved_calendar_sync_pending"
+-  defp status_word(%Parent{status: :cancelled}), do: "cancelled"
+-
+-  # Durable, per-host truth, using the same rule the sync layer itself uses
+-  # (`CalendarEventSync.calendar_mapping?/1`): a provider event id, or a
+-  # calendar_uid that has left Tymeslot's UUID space (the CalDAV family
+-  # overwrites it with the provider's identifier at persist time).
+-  # Otherwise the meeting's own job row decides between pending and failed.
+-  # Job rows are pruned after an hour, so an absent row for an old
+-  # reservation reads "failed" — a conservative, operator-verifiable
+-  # answer, never a false "synced".
+-  defp calendar_sync(%Parent{status: :reserved} = parent, meeting) do
+-    cond do
+-      provider_mapping?(meeting) ->
+-        "synced"
+-
+-      executable_job?(meeting, "create") ->
+-        "pending"
+-
+-      job_row?(meeting, "create") ->
+-        # A terminal job (completed or discarded) without a provider mapping.
+-        "failed"
+-
+-      recent?(parent) ->
+-        # No row yet: freshly committed (or pruned under an hour ago).
+-        "pending"
+-
+-      true ->
+-        "failed"
+-    end
+-  end
+-
+-  defp calendar_sync(%Parent{status: :cancelled}, meeting) do
+-    cond do
+-      executable_job?(meeting, "delete") ->
+-        "delete_pending"
+-
+-      latest_job_state(meeting, "delete") == "completed" ->
+-        # The worker answered :ok: the event is gone, or none was ever owed.
+-        "deleted"
+-
+-      job_row?(meeting, "delete") ->
+-        # Terminal without success (discarded by a provider refusal, say).
+-        "failed"
+-
+-      provider_mapping?(meeting) ->
+-        # An event Tymeslot believes exists, with no work owed and none done:
+-        # operator attention.
+-        "failed"
+-
+-      true ->
+-        # No mapping and no deletion owed: there is no event at the provider.
+-        "deleted"
+-    end
+-  end
+-
+-  defp provider_mapping?(meeting) do
+-    present?(meeting.provider_event_id) or external_id?(meeting.calendar_uid)
+-  end
+-
+-  defp present?(id) when is_binary(id), do: byte_size(id) > 0
+-  defp present?(_id), do: false
+-
+-  defp external_id?(nil), do: false
+-
+-  defp external_id?(uid) do
+-    case Ecto.UUID.cast(uid) do
+-      {:ok, _uuid} -> false
+-      :error -> true
+-    end
+-  end
+-
+-  defp executable_job?(meeting, action) do
+-    case latest_job_state(meeting, action) do
+-      nil -> false
+-      state -> state in @job_pending_states
+-    end
+-  end
+-
+-  defp job_row?(meeting, action), do: latest_job_state(meeting, action) != nil
+-
+-  defp recent?(parent) do
+-    DateTime.diff(Clock.utc_now(), parent.updated_at) < 3_600
+-  end
+-
+-  defp latest_job_state(meeting, action) do
+-    from(j in Oban.Job,
+-      where: j.queue == "calendar_events",
+-      where: fragment("?->>'action' = ?", j.args, ^action),
+-      where: fragment("?->>'meeting_id' = ?", j.args, ^meeting.id),
+-      order_by: [desc: j.id],
+-      limit: 1,
+-      select: j.state
+-    )
+-    |> Repo.one()
+-  end
+-
+-  defp ordered_meetings(parent) do
+-    [parent.first_meeting_id, parent.second_meeting_id]
+-    |> Enum.map(&Repo.get!(MeetingSchema, &1))
+-  end
+-
+-  defp meeting_of_parent(parent, meeting_id) do
+-    if meeting_id in [parent.first_meeting_id, parent.second_meeting_id] do
+-      Repo.get(MeetingSchema, meeting_id)
+-    else
+-      nil
+-    end
+-  end
+-
+-  @doc """
+-  The canonical intent map of a create input: exactly what the intent hash
+-  covers.
+-  """
+-  defdelegate canonical_intent(input), to: Intent
+-end
++defmodule Tymeslot.Bookings.Couples do
++  @moduledoc """
++  The B1 scheduler-side paired reservation primitive.
++
++  One couples reservation is one host pair (two organizers) booked for one
++  instant. This module owns the atomic reservation, its durable idempotency,
++  the paired cancellation and the per-host calendar-sync status.
++
++  ## Atomicity and the locks
++
++  Cheap validation runs first; then, inside a single `Repo.transaction`:
++
++  1. a durable intent row claims the idempotency key (the unique index
++     arbitrates concurrent claims — see `BookingIntent`);
++  2. both organizers' schedule locks are taken in ascending organizer-id
++     order, so opposing submissions serialize instead of deadlocking;
++  3. each host's booking limits and conflicts are re-checked under the
++     locks (`Scheduling.create_meeting_conflict_checked_in_tx/2`, the
++     transaction-aware form of the ordinary booking's conflict-checked
++     write) and the meeting, its guests, its calendar job and the coupled
++     parent row are written — or nothing is.
++
++  Either host failing rolls back both meetings, both jobs, the parent and
++  the intent claim: competing customers for either overlapping host interval
++  cannot both commit.
++
++  ## Honest boundaries
++
++  - The fresh external-calendar reads before the transaction are advisory:
++    a provider change can still race the check. Per the owner policy, a
++    clash, an incomplete read, a timeout or any other unverifiable result
++    refuses the pair (fail closed) — but this does not reserve provider
++    resources, and delivery is never atomic with the commit.
++  - Provider delivery is the persisted Oban jobs the transaction commits.
++    Per-host sync status (`calendar_sync`) reads durable state: the meeting's
++    provider event mapping and the job rows. A failed host is an operator
++    repair (`retry_failed_sync/2`), not a rollback.
++  - Cancellation is paired and idempotent in the local transaction; provider
++    deletions are asynchronous per host and can partially fail. Nothing here
++    claims atomic external delivery or deletion.
++
++  ## Zero cost
++
++  Price metadata comes from the server-owned catalog and is display only:
++  `amount_charged_cents` is always 0 and no payment flow is ever started.
++  """
++
++  require Logger
++
++  import Ecto.Query, only: [from: 2]
++
++  alias Ecto.Changeset
++  alias Tymeslot.Availability
++  alias Tymeslot.Availability.Schedules
++  alias Tymeslot.Bookings.Activation
++  alias Tymeslot.Bookings.CalendarCheck
++  alias Tymeslot.Bookings.CalendarJobs
++  alias Tymeslot.Bookings.BuildParams
++  alias Tymeslot.Bookings.Cancel
++  alias Tymeslot.Bookings.Create.Persist
++  alias Tymeslot.Bookings.Couples.BookingIntent
++  alias Tymeslot.Bookings.Couples.Catalog
++  alias Tymeslot.Bookings.Couples.Intent
++  alias Tymeslot.Bookings.Couples.Parent
++  alias Tymeslot.Bookings.MeetingAttributes
++  alias Tymeslot.Bookings.ScheduleCheck
++  alias Tymeslot.Bookings.Validation
++  alias Tymeslot.Clock
++  alias Tymeslot.Integrations.Calendar.CalendarEventScheduler
++  alias Tymeslot.Meetings.MeetingConflictQueries
++  alias Tymeslot.Meetings.MeetingSchema
++  alias Tymeslot.Meetings.MeetingTransitionQueries
++  alias Tymeslot.Meetings.Scheduling
++  alias Tymeslot.MeetingTypes
++  alias Tymeslot.Repo
++  alias Tymeslot.Timezones
++  alias UUID
++
++  @cancellation_reason "Cancelled as part of a couples reservation"
++
++  @job_pending_states ["available", "scheduled", "executing", "retryable", "snoozed"]
++
++  @type person :: %{optional(String.t()) => String.t()}
++
++  @type create_input :: %{
++          required(:idempotency_key) => String.t(),
++          required(:offer_key) => String.t(),
++          required(:starts_at) => DateTime.t(),
++          required(:user_timezone) => String.t(),
++          optional(:guest_count) => 1 | 2,
++          optional(:stretch_recipient) => String.t() | nil,
++          required(:attendee) => person(),
++          optional(:guests) => [person()]
++        }
++
++  # ---------------------------------------------------------------------------
++  # Reservation
++  # ---------------------------------------------------------------------------
++
++  @doc """
++  Reserves both hosts for one instant, atomically and idempotently.
++
++  Returns `{:ok, envelope}` — `envelope["idempotent_replay"]` is true when a
++  previous identical request's committed outcome is re-read from the ledger —
++  or `{:error, reason}`: `:idempotency_conflict`, `:slot_taken`,
++  `:availability_unverifiable`, `:booking_limit_reached`, `:booking_window`,
++  `:invalid_starts_at`, `:invalid_offer`, `:invalid_idempotency_key`,
++  `:invalid_guests`, `:invalid_stretch`, `:invalid_attendee`,
++  `:invalid_timezone`, `:intent_unresolved` or `:database_error`.
++
++  A committed ledger entry answers before any occupancy-dependent check: a
++  replay is replayed and a changed intent conflicts whether or not the slot
++  is free now. (The in-transaction claim remains the arbitration point for
++  concurrent requests.)
++  """
++  @spec create(create_input()) :: {:ok, map()} | {:error, atom()}
++  def create(input) when is_map(input) do
++    with :ok <- validate_key(input),
++         {:ok, offer} <- Catalog.resolve(input.offer_key),
++         :ok <- validate_semantics(input, offer) do
++      hash = Intent.hash_of(Intent.canonical_intent(input))
++
++      case unlocked_ledger_lookup(input.idempotency_key, hash) do
++        {:replay, intent} ->
++          {:ok, Map.put(intent.response, "idempotent_replay", true)}
++
++        {:error, :idempotency_conflict} ->
++          {:error, :idempotency_conflict}
++
++        nil ->
++          with {:ok, plan} <- resolve_plan(offer, input),
++               :ok <- validate_times(plan, input),
++               :ok <- strict_calendar_probe(plan, input) do
++            reserve(plan, input, hash)
++          else
++            {:error, reason} -> {:error, reason}
++          end
++      end
++    else
++      {:error, reason} -> {:error, reason}
++    end
++  rescue
++    error ->
++      Logger.error("Couples reservation failed: " <> Exception.format(:error, error, __STACKTRACE__))
++
++      {:error, :database_error}
++  end
++
++  # Advisory read of the ledger before any slot work: committed outcomes
++  # replay and conflicting intents refuse without needing the slot to be
++  # free. The claim inside the reservation transaction remains the authority
++  # when this unlocked read races a concurrent request.
++  defp unlocked_ledger_lookup(key, hash) do
++    case Repo.get_by(BookingIntent, key: key) do
++      %BookingIntent{state: :committed, response: response, intent_hash: intent_hash} ->
++        cond do
++          intent_hash != hash -> {:error, :idempotency_conflict}
++          is_map(response) -> {:replay, %BookingIntent{response: response}}
++          true -> nil
++        end
++
++      %BookingIntent{intent_hash: intent_hash} when intent_hash != hash ->
++        {:error, :idempotency_conflict}
++
++      _uncommitted_or_absent ->
++        nil
++    end
++  end
++
++  # Cheap validations -------------------------------------------------------------
++
++  defp validate_key(%{idempotency_key: key}) when is_binary(key) do
++    if byte_size(key) in 16..128, do: :ok, else: {:error, :invalid_idempotency_key}
++  end
++
++  defp validate_key(_input), do: {:error, :invalid_idempotency_key}
++
++  defp validate_semantics(input, offer) do
++    with :ok <- validate_guests(input),
++         :ok <- validate_stretch(input, offer.hosts),
++         :ok <- validate_attendee(input) do
++      validate_timezone(input)
++    end
++  end
++
++  defp validate_guests(%{guest_count: guest_count} = input) when guest_count in [1, 2] do
++    guests = Map.get(input, :guests, [])
++
++    cond do
++      guest_count == 1 and guests != [] ->
++        {:error, :invalid_guests}
++
++      guest_count == 2 and not one_valid_guest?(guests) ->
++        {:error, :invalid_guests}
++
++      true ->
++        :ok
++    end
++  end
++
++  defp validate_guests(_input), do: {:error, :invalid_guests}
++
++  defp one_valid_guest?([guest]), do: valid_person?(guest)
++  defp one_valid_guest?(_guests), do: false
++
++  # A stretch request is accepted only when a single guest attends and the
++  # offer actually defines a longer stretch; base-only offers reject it.
++  defp validate_stretch(%{guest_count: 2, stretch_recipient: nil}, _hosts), do: :ok
++  defp validate_stretch(%{guest_count: 1, stretch_recipient: nil}, _hosts), do: :ok
++
++  defp validate_stretch(%{guest_count: 1, stretch_recipient: key}, hosts)
++       when is_binary(key) do
++    case Enum.find(hosts, &(&1[:key] == key)) do
++      %{duration_minutes: base, stretch_duration_minutes: stretch}
++      when is_integer(base) and is_integer(stretch) and stretch > base ->
++        :ok
++
++      _other ->
++        {:error, :invalid_stretch}
++    end
++  end
++
++  defp validate_stretch(_input, _hosts), do: {:error, :invalid_stretch}
++
++  defp validate_attendee(%{attendee: attendee}) do
++    if valid_person?(attendee), do: :ok, else: {:error, :invalid_attendee}
++  end
++
++  defp validate_attendee(_input), do: {:error, :invalid_attendee}
++
++  defp validate_timezone(%{user_timezone: tz}) do
++    case Timezones.validate(tz) do
++      {:ok, _tz} -> :ok
++      {:error, _message} -> {:error, :invalid_timezone}
++    end
++  end
++
++  defp validate_timezone(_input), do: {:error, :invalid_timezone}
++
++  defp valid_person?(%{"name" => name, "email" => email})
++       when is_binary(name) and is_binary(email) do
++    String.trim(name) != "" and String.contains?(email, "@") and
++      not String.contains?(email, " ") and byte_size(email) <= 254
++  end
++
++  defp valid_person?(_person), do: false
++
++  # Server-side plan resolution: both types must be active for their hosts.
++  defp resolve_plan(offer, input) do
++    hosts =
++      Enum.map(offer.hosts, fn host ->
++        case MeetingTypes.get_meeting_type(host.meeting_type_id, host.organizer_user_id) do
++          %{is_active: true} = type ->
++            guest_count = Map.get(input, :guest_count, 1)
++            duration = duration_for_host(host, guest_count, input[:stretch_recipient])
++
++            {:ok, Map.merge(host, %{type: type, duration_minutes: duration})}
++
++          _other ->
++            {:error, :invalid_offer}
++        end
++      end)
++
++    if Enum.all?(hosts, &match?({:ok, _}, &1)) do
++      {:ok,
++       %{
++         offer_key: input.offer_key,
++         hosts: Enum.map(hosts, &elem(&1, 1)),
++         price_total_cents: offer.price_total_cents,
++         travel_fee_included: Map.get(offer, :travel_fee_included, true)
++       }}
++    else
++      {:error, :invalid_offer}
++    end
++  end
++
++  defp duration_for_host(host, 2, _stretch), do: host.duration_minutes
++
++  defp duration_for_host(host, 1, stretch_recipient),
++    do: if(stretch_recipient == host.key, do: host.stretch_duration_minutes, else: host.duration_minutes)
++
++  # Per-host cheap time validation before any lock is taken.
++  defp validate_times(plan, input) do
++    Enum.reduce_while(plan.hosts, :ok, fn host, :ok ->
++      config = Schedules.booking_config(host.organizer_user_id, host.type)
++
++      case Validation.validate_booking_time(input.starts_at, config) do
++        :ok ->
++          case slot_on_schedule(host, input) do
++            :ok -> {:cont, :ok}
++            {:error, _reason} -> {:halt, {:error, :slot_taken}}
++          end
++
++        {:error, :in_past} ->
++          {:halt, {:error, :invalid_starts_at}}
++
++        {:error, _too_soon_or_far} ->
++          {:halt, {:error, :booking_window}}
++      end
++    end)
++  end
++
++  defp slot_on_schedule(host, input) do
++    date = DateTime.shift_zone!(input.starts_at, input.user_timezone) |> DateTime.to_date()
++
++    ScheduleCheck.validate_slot_on_schedule(
++      date,
++      input.starts_at,
++      host.duration_minutes,
++      input.user_timezone,
++      Schedules.booking_config(host.organizer_user_id, host.type),
++      host.organizer_user_id
++    )
++  end
++
++  # The external-calendar precondition: fresh reads for BOTH hosts, refused
++  # closed on anything the check cannot verify. These reads are advisory —
++  # they reserve nothing at the provider — and a provider change can still
++  # race between check and delivery.
++  defp strict_calendar_probe(plan, input) do
++    Enum.reduce_while(plan.hosts, :ok, fn host, :ok ->
++      slot = %{
++        start_datetime: input.starts_at,
++        end_datetime: DateTime.add(input.starts_at, host.duration_minutes * 60, :second),
++        organizer_user_id: host.organizer_user_id
++      }
++
++      config = Schedules.booking_config(host.organizer_user_id, host.type)
++
++      case CalendarCheck.probe(slot, config) do
++        :ok ->
++          {:cont, :ok}
++
++        {:error, :slot_unavailable} ->
++          Logger.info("Couples reservation refused: external calendar clash",
++            organizer_user_id: host.organizer_user_id
++          )
++
++          {:halt, {:error, :slot_taken}}
++
++        {:error, reason} ->
++          Logger.warning("Couples reservation refused: availability unverifiable",
++            organizer_user_id: host.organizer_user_id,
++            reason: inspect(reason)
++          )
++
++          {:halt, {:error, :availability_unverifiable}}
++      end
++    end)
++  end
++
++  # The atomic reservation -------------------------------------------------------
++
++  defp reserve(plan, input, hash) do
++    case Repo.transaction(fn ->
++           intent = claim_intent!(input.idempotency_key, hash)
++
++           # Deterministic ascending organizer-id lock order: opposing
++           # submissions queue on the same first lock instead of deadlocking.
++           [first, second] = Enum.sort_by(plan.hosts, & &1.organizer_user_id)
++           :ok = MeetingConflictQueries.lock_organizer_schedule(first.organizer_user_id)
++           :ok = MeetingConflictQueries.lock_organizer_schedule(second.organizer_user_id)
++
++           {meeting_a, pending_a} = reserve_host(first, input)
++           {meeting_b, pending_b} = reserve_host(second, input)
++
++           [low, high] = Enum.sort([meeting_a.id, meeting_b.id])
++           by_id = %{meeting_a.id => meeting_a, meeting_b.id => meeting_b}
++
++           parent =
++             %Parent{}
++             |> Parent.changeset(%{
++               intent_key: input.idempotency_key,
++               offer_key: plan.offer_key,
++               status: :reserved,
++               price_total_cents: plan.price_total_cents,
++               travel_fee_included: plan.travel_fee_included,
++               amount_charged_cents: 0,
++               first_organizer_user_id: by_id[low].organizer_user_id,
++               second_organizer_user_id: by_id[high].organizer_user_id,
++               first_meeting_id: low,
++               second_meeting_id: high
++             })
++             |> Repo.insert!()
++
++           envelope = %{"status" => "reserved_calendar_sync_pending"}
++           envelope = Map.merge(envelope, envelope_body(parent, [meeting_a, meeting_b]))
++
++           intent
++           |> Changeset.change(state: :committed, parent_id: parent.id, response: envelope)
++           |> Repo.update!()
++
++           %{
++             parent: parent,
++             meetings: [meeting_a, meeting_b],
++             envelope: envelope,
++             pendings: [pending_a, pending_b]
++           }
++         end) do
++      {:ok, result} ->
++        Enum.each(result.meetings, &Availability.changed(&1.organizer_user_id))
++        Enum.each(result.pendings, &Activation.after_commit/1)
++        {:ok, Map.put(result.envelope, "idempotent_replay", false)}
++
++      {:error, {:replay, intent}} ->
++        {:ok, Map.put(intent.response, "idempotent_replay", true)}
++
++      {:error, {:idempotency_conflict, _key}} ->
++        {:error, :idempotency_conflict}
++
++      {:error, reason} ->
++        {:error, normalize_error(reason)}
++    end
++  end
++
++  defp normalize_error({:too_soon, _}), do: :booking_window
++  defp normalize_error(:time_conflict), do: :slot_taken
++  defp normalize_error(:off_schedule), do: :slot_taken
++  defp normalize_error(reason) when is_atom(reason), do: reason
++  defp normalize_error(_other), do: :database_error
++
++  # The claim is the arbitration point: the unique index blocks a concurrent
++  # same-key insert until the first holder settles, then this transaction
++  # reads the settled row. Committed + same hash replays; committed + other
++  # hash conflicts; anything else fails closed rather than re-creating.
++  defp claim_intent!(key, hash, retried? \\ false)
++
++  defp claim_intent!(key, hash, false) do
++    changeset = BookingIntent.changeset(%BookingIntent{}, %{key: key, intent_hash: hash, state: :in_progress})
++
++    # A failing INSERT leaves the whole transaction in an aborted state, so
++    # the claim is fenced with its own savepoint: the read-back that
++    # classifies the collision needs the transaction alive.
++    Repo.query!("SAVEPOINT couples_intent_claim")
++
++    case Repo.insert(changeset) do
++      {:ok, intent} ->
++        Repo.query!("RELEASE SAVEPOINT couples_intent_claim")
++        intent
++
++      {:error, changeset} ->
++        Repo.query!("ROLLBACK TO SAVEPOINT couples_intent_claim")
++
++        if BookingIntent.key_taken?(changeset) do
++          case Repo.get_by(BookingIntent, key: key) do
++            %BookingIntent{} = existing ->
++              cond do
++                existing.intent_hash != hash ->
++                  Repo.rollback({:idempotency_conflict, key})
++
++                existing.state == :committed ->
++                  Repo.rollback({:replay, existing})
++
++                true ->
++                  Logger.warning("Couples reservation hit an unresolved durable intent",
++                    intent_key: key,
++                    state: existing.state
++                  )
++
++                  Repo.rollback(:intent_unresolved)
++              end
++
++            # The winner rolled back between our violation and this read:
++            # the key is free again; one retry, then give up for real.
++            nil ->
++              claim_intent!(key, hash, true)
++          end
++        else
++          Repo.rollback(:database_error)
++        end
++    end
++  end
++
++  defp claim_intent!(_key, _hash, true), do: Repo.rollback(:database_error)
++
++  defp reserve_host(host, input) do
++    booking_data = host_booking_data(host, input)
++    meeting_attrs = MeetingAttributes.build(BuildParams.new(booking_data))
++
++    with {:ok, meeting} <- create_meeting_checked(meeting_attrs),
++         {:ok, _guests} <- Persist.create_guests(meeting, booking_data),
++         {:ok, _job} <- CalendarJobs.schedule_job(meeting, "create"),
++         {:ok, pending} <- Activation.activate_in_transaction(meeting, with_video_room: false) do
++      {meeting, pending}
++    else
++      {:error, reason} ->
++        Repo.rollback(normalize_error(reason))
++    end
++  end
++
++  # Runs within the caller's transaction: takes this host's schedule lock
++  # (re-entrant — already held), re-checks limits and conflicts under it,
++  # and inserts. Any refusal rolls the whole couples transaction back.
++  defp create_meeting_checked(meeting_attrs) do
++    Scheduling.create_meeting_conflict_checked_in_tx(meeting_attrs, enforce_booking_limits: true)
++  end
++
++  defp host_booking_data(host, input) do
++    %{
++      meeting_uid: UUID.uuid4(),
++      form_data: %{
++        "name" => input.attendee["name"],
++        "email" => input.attendee["email"],
++        "message" => nil
++      },
++      start_datetime: input.starts_at,
++      end_datetime: DateTime.add(input.starts_at, host.duration_minutes * 60, :second),
++      duration_minutes: host.duration_minutes,
++      user_timezone: input.user_timezone,
++      organizer_user_id: host.organizer_user_id,
++      meeting_type_id: host.meeting_type_id,
++      meeting_type: host.type,
++      guest_emails: guest_emails(input),
++      custom_fields_snapshot: [],
++      custom_field_answers: %{}
++    }
++  end
++
++  defp guest_emails(%{guest_count: 2, guests: [partner]}), do: [partner["email"]]
++  defp guest_emails(_input), do: []
++
++  # ---------------------------------------------------------------------------
++  # Status
++  # ---------------------------------------------------------------------------
++
++  @doc """
++  The current envelope of a couples reservation, by idempotency key:
++  per-host calendar-sync status derived from durable state (provider event
++  mappings and job rows), never from process-local caches.
++  """
++  @spec status(String.t()) :: map() | {:error, :not_found}
++  def status(idempotency_key) when is_binary(idempotency_key) do
++    case Repo.get_by(Parent, intent_key: idempotency_key) do
++      %Parent{} = parent -> live_envelope(parent)
++      nil -> {:error, :not_found}
++    end
++  end
++
++  @doc """
++  The current envelope by parent id (the `couples_booking_id`).
++  """
++  @spec parent_status(String.t()) :: map() | {:error, :not_found}
++  def parent_status(parent_id) do
++    case Repo.get(Parent, parent_id) do
++      %Parent{} = parent -> live_envelope(parent)
++      nil -> {:error, :not_found}
++    end
++  end
++
++  # ---------------------------------------------------------------------------
++  # Paired cancellation
++  # ---------------------------------------------------------------------------
++
++  @doc """
++  Returns the couples reservation whose pair includes `meeting_id` as one of its
++  two legs, or `nil` when the meeting is not part of a couples reservation.
++  """
++  @spec parent_for_meeting(term()) :: Parent.t() | nil
++  def parent_for_meeting(meeting_id) do
++    Repo.one(
++      from(p in Parent,
++        where: p.first_meeting_id == ^meeting_id or p.second_meeting_id == ^meeting_id,
++        limit: 1
++      )
++    )
++  end
++
++  @doc """
++  Cancels both meetings and enqueues both provider deletions in one local
++  transaction. Idempotent: cancelling again returns the cancelled envelope
++  without re-queueing. Provider deletion is asynchronous per host and can
++  partially fail; `calendar_sync` per meeting reports it and
++  `retry_failed_sync/2` re-arms a failed deletion.
++  """
++  @spec cancel(String.t()) :: {:ok, map()} | {:error, :not_found}
++  def cancel(parent_id) do
++    case Repo.get(Parent, parent_id) do
++      %Parent{status: :cancelled} = parent ->
++        {:ok, Map.put(live_envelope(parent), "idempotent_replay", true)}
++
++      %Parent{} = parent ->
++        do_cancel(parent)
++
++      nil ->
++        {:error, :not_found}
++    end
++  end
++
++  defp do_cancel(parent) do
++    case Repo.transaction(fn ->
++           meetings = ordered_meetings(parent)
++           now = DateTime.truncate(Clock.utc_now(), :second)
++
++           Enum.each(meetings, fn meeting ->
++             # Guarded transition: a host cancelling one meeting alone
++             # concurrently does not fail the pair.
++             case MeetingTransitionQueries.transition_to_cancelled(meeting.id,
++                    cancelled_at: now,
++                    cancellation_reason: @cancellation_reason
++                  ) do
++               {:ok, _meeting} -> :ok
++               {:error, :already_cancelled} -> :ok
++             end
++           end)
++
++           Enum.each(meetings, fn meeting ->
++             case CalendarEventScheduler.schedule_calendar_deletion(meeting.id) do
++               {:ok, _job} -> :ok
++               # Fail closed: the cancellation is retried whole, so both
++               # deletion jobs are owed or neither is.
++               {:error, reason} -> Repo.rollback({:delete_enqueue_failed, meeting.id, reason})
++             end
++           end)
++
++           parent
++           |> Changeset.change(status: :cancelled, cancelled_at: now)
++           |> Repo.update!()
++         end) do
++      {:ok, _} ->
++        parent = Repo.reload!(parent)
++        meetings = ordered_meetings(parent)
++
++        # Best-effort notifications after commit; they never fail the cancel.
++        Enum.each(meetings, &Cancel.announce/1)
++
++        Availability.changed(parent.first_organizer_user_id)
++        Availability.changed(parent.second_organizer_user_id)
++
++        {:ok, Map.put(live_envelope(parent), "idempotent_replay", false)}
++
++      {:error, reason} ->
++        Logger.error("Couples cancellation failed", parent_id: parent.id, reason: inspect(reason))
++
++        {:error, :database_error}
++    end
++  end
++
++  # ---------------------------------------------------------------------------
++  # Operator repair
++  # ---------------------------------------------------------------------------
++
++  @doc """
++  Re-arms the create job of one host whose calendar sync failed. The synced
++  host is untouched; the provider deduplicates by the meeting's calendar UID
++  if an event somehow already exists.
++  """
++  @spec retry_failed_sync(String.t(), String.t()) :: :ok | {:error, :not_found | :not_failed}
++  def retry_failed_sync(parent_id, meeting_id) do
++    with %Parent{} = parent <- Repo.get(Parent, parent_id),
++         %MeetingSchema{} = meeting <- meeting_of_parent(parent, meeting_id),
++         "failed" <- calendar_sync(parent, meeting) do
++      {:ok, _job} = CalendarJobs.schedule_job(meeting, "create")
++      :ok
++    else
++      nil -> {:error, :not_found}
++      state when is_binary(state) -> {:error, :not_failed}
++    end
++  end
++
++  # ---------------------------------------------------------------------------
++  # Envelope and per-host sync status
++  # ---------------------------------------------------------------------------
++
++  defp live_envelope(parent) do
++    meetings = ordered_meetings(parent)
++
++    %{"status" => status_word(parent)}
++    |> Map.merge(envelope_body(parent, meetings))
++  end
++
++  defp envelope_body(parent, meetings) do
++    %{
++      "couples_booking_id" => parent.id,
++      "meetings" =>
++        Enum.map(meetings, fn meeting ->
++          %{
++            "meeting_id" => meeting.id,
++            "uid" => meeting.uid,
++            "organizer_user_id" => meeting.organizer_user_id,
++            "status" => to_string(meeting.status),
++            "duration_minutes" => meeting.duration,
++            "calendar_sync" => calendar_sync(parent, meeting)
++          }
++        end),
++      "price" => %{
++        "total_cents" => parent.price_total_cents,
++        "travel_fee_included" => parent.travel_fee_included,
++        "charged_cents" => parent.amount_charged_cents
++      }
++    }
++  end
++
++  defp status_word(%Parent{status: :reserved}), do: "reserved_calendar_sync_pending"
++  defp status_word(%Parent{status: :cancelled}), do: "cancelled"
++
++  # Durable, per-host truth, using the same rule the sync layer itself uses
++  # (`CalendarEventSync.calendar_mapping?/1`): a provider event id, or a
++  # calendar_uid that has left Tymeslot's UUID space (the CalDAV family
++  # overwrites it with the provider's identifier at persist time).
++  # Otherwise the meeting's own job row decides between pending and failed.
++  # Job rows are pruned after an hour, so an absent row for an old
++  # reservation reads "failed" — a conservative, operator-verifiable
++  # answer, never a false "synced".
++  defp calendar_sync(%Parent{status: :reserved} = parent, meeting) do
++    cond do
++      provider_mapping?(meeting) ->
++        "synced"
++
++      executable_job?(meeting, "create") ->
++        "pending"
++
++      job_row?(meeting, "create") ->
++        # A terminal job (completed or discarded) without a provider mapping.
++        "failed"
++
++      recent?(parent) ->
++        # No row yet: freshly committed (or pruned under an hour ago).
++        "pending"
++
++      true ->
++        "failed"
++    end
++  end
++
++  defp calendar_sync(%Parent{status: :cancelled}, meeting) do
++    cond do
++      executable_job?(meeting, "delete") ->
++        "delete_pending"
++
++      latest_job_state(meeting, "delete") == "completed" ->
++        # The worker answered :ok: the event is gone, or none was ever owed.
++        "deleted"
++
++      job_row?(meeting, "delete") ->
++        # Terminal without success (discarded by a provider refusal, say).
++        "failed"
++
++      provider_mapping?(meeting) ->
++        # An event Tymeslot believes exists, with no work owed and none done:
++        # operator attention.
++        "failed"
++
++      true ->
++        # No mapping and no deletion owed: there is no event at the provider.
++        "deleted"
++    end
++  end
++
++  defp provider_mapping?(meeting) do
++    present?(meeting.provider_event_id) or external_id?(meeting.calendar_uid)
++  end
++
++  defp present?(id) when is_binary(id), do: byte_size(id) > 0
++  defp present?(_id), do: false
++
++  defp external_id?(nil), do: false
++
++  defp external_id?(uid) do
++    case Ecto.UUID.cast(uid) do
++      {:ok, _uuid} -> false
++      :error -> true
++    end
++  end
++
++  defp executable_job?(meeting, action) do
++    case latest_job_state(meeting, action) do
++      nil -> false
++      state -> state in @job_pending_states
++    end
++  end
++
++  defp job_row?(meeting, action), do: latest_job_state(meeting, action) != nil
++
++  defp recent?(parent) do
++    DateTime.diff(Clock.utc_now(), parent.updated_at) < 3_600
++  end
++
++  defp latest_job_state(meeting, action) do
++    from(j in Oban.Job,
++      where: j.queue == "calendar_events",
++      where: fragment("?->>'action' = ?", j.args, ^action),
++      where: fragment("?->>'meeting_id' = ?", j.args, ^meeting.id),
++      order_by: [desc: j.id],
++      limit: 1,
++      select: j.state
++    )
++    |> Repo.one()
++  end
++
++  defp ordered_meetings(parent) do
++    [parent.first_meeting_id, parent.second_meeting_id]
++    |> Enum.map(&Repo.get!(MeetingSchema, &1))
++  end
++
++  defp meeting_of_parent(parent, meeting_id) do
++    if meeting_id in [parent.first_meeting_id, parent.second_meeting_id] do
++      Repo.get(MeetingSchema, meeting_id)
++    else
++      nil
++    end
++  end
++
++  @doc """
++  The canonical intent map of a create input: exactly what the intent hash
++  covers.
++  """
++  defdelegate canonical_intent(input), to: Intent
++end
+diff --git a/new/test/tymeslot/bookings/couples_cascade_test.exs b/test/tymeslot/bookings/couples_cascade_test.exs
+new file mode 100644
+index 0000000..c8f2c10
+--- /dev/null
++++ b/test/tymeslot/bookings/couples_cascade_test.exs
+@@ -0,0 +1,310 @@
++defmodule Tymeslot.Bookings.CouplesCascadeTest do
++  @moduledoc """
++  Regression tests for the couples cancel-cascade: every single-meeting
++  cancel surface routes a couples leg into the paired primitive
++  (`Tymeslot.Bookings.Couples.cancel/1`), so cancelling ONE leg cancels the
++  PAIR, enqueues both provider deletions and marks the envelope cancelled.
++  The production defect this suite pins: one leg cancelled alone freed one
++  calendar while the sibling stayed confirmed, and after both legs were
++  separately cancelled the envelope still read `reserved`.
++
++  Meetings outside a couples pair keep cancelling alone, policy refusals
++  keep refusing a couples leg before any pair routing happens, and an
++  already-cancelled leg never re-triggers the pair.
++
++  Providers and SMTP are mocked (`Tymeslot.CalendarMock`, the Swoosh test
++  adapter); no test reaches a real calendar, email or payment service.
++  """
++
++  # async: false: the tests replace global config (`:couples_offers`) and run
++  # against rows the sandbox shares only with the test owner.
++  use Tymeslot.DataCase, async: false
++  use Oban.Testing, repo: Tymeslot.Repo
++
++  @moduletag :bookings
++  @moduletag :couples
++
++  import Mox
++  import Ecto.Query
++  import Tymeslot.AvailabilityTestHelpers, only: [create_always_bookable_profile: 1]
++  import Tymeslot.Factory
++  import Tymeslot.TestMocks
++
++  alias Tymeslot.TestMocks
++
++  alias Ecto.Changeset
++  alias Tymeslot.Bookings.Cancel
++  alias Tymeslot.Bookings.Couples
++  alias Tymeslot.Meetings.MeetingSchema
++  alias Tymeslot.Repo
++
++  @tz "America/New_York"
++
++  setup :verify_on_exit!
++
++  setup do
++    TestMocks.setup_email_mocks()
++    # Global stubs: the availability pre-check reads calendars from inside
++    # an unlinked task, which only stubs (never expects) can answer; the
++    # meeting-attribute builder asks the same seam for the host's booking
++    # integration.
++    stub(Tymeslot.CalendarMock, :get_events_for_range_fresh, fn _, _, _ -> {:ok, []} end)
++    stub(Tymeslot.CalendarMock, :get_booking_integration_info, fn _ -> {:error, :no_integration} end)
++
++    %{user: carlos} = create_always_bookable_profile(timezone: @tz)
++    %{user: jasmine} = create_always_bookable_profile(timezone: @tz)
++
++    type_carlos =
++      insert(:meeting_type, user: carlos, duration_minutes: 60, name: "Couples 60", allow_guests: true)
++
++    type_jasmine =
++      insert(:meeting_type, user: jasmine, duration_minutes: 60, name: "Couples 60", allow_guests: true)
++
++    carlos_integration = insert(:calendar_integration, user: carlos)
++    jasmine_integration = insert(:calendar_integration, user: jasmine)
++
++    offers =
++      build_offers(carlos.id, jasmine.id, type_carlos.id, type_jasmine.id)
++
++    Application.put_env(:tymeslot, :couples_offers, offers)
++
++    on_exit(fn ->
++      Application.delete_env(:tymeslot, :couples_offers)
++    end)
++
++    %{
++      carlos: carlos,
++      jasmine: jasmine,
++      carlos_integration: carlos_integration,
++      jasmine_integration: jasmine_integration,
++      offers: offers
++    }
++  end
++
++  describe "one leg cancelled from a single-meeting surface" do
++    test "the attendee surface cancels the whole pair, the envelope and both deletions", _ctx do
++      input = valid_input()
++      assert {:ok, _envelope} = Couples.create(input)
++      parent = Repo.get_by(Couples.Parent, intent_key: input.idempotency_key)
++
++      first = Repo.get(MeetingSchema, parent.first_meeting_id)
++      second = Repo.get(MeetingSchema, parent.second_meeting_id)
++
++      last = max_job_id()
++      assert {:ok, leg} = Cancel.execute(first)
++
++      # Cancelling ONE leg cancelled BOTH: the paired primitive owns the
++      # whole pair, never just the triggering leg.
++      assert Repo.reload!(first).status == :cancelled
++      assert Repo.reload!(first).cancelled_at
++      assert Repo.reload!(second).status == :cancelled
++      assert Repo.reload!(second).cancelled_at
++
++      # The envelope recorded the cancel, while the ledger still records
++      # only the create: the intent keeps its committed state, the parent
++      # row carries the cancellation.
++      parent = Repo.reload!(parent)
++      assert parent.status == :cancelled
++      assert parent.cancelled_at
++
++      intent = Repo.get_by(Couples.BookingIntent, key: input.idempotency_key)
++      assert intent.state == :committed
++
++      # Both provider deletions are owed, as durable jobs.
++      assert length(jobs_after(last, "delete")) == 2
++
++      # The caller gets the reloaded triggering leg, so the attendee
++      # surface can build its cancel-confirmed redirect from its uid.
++      assert leg.id == first.id
++      assert Repo.reload!(leg).status == :cancelled
++    end
++
++    test "the organizer surface (caller: :organizer) cascades identically from the second leg",
++         _ctx do
++      input = valid_input()
++      assert {:ok, _envelope} = Couples.create(input)
++      parent = Repo.get_by(Couples.Parent, intent_key: input.idempotency_key)
++
++      first = Repo.get(MeetingSchema, parent.first_meeting_id)
++      second = Repo.get(MeetingSchema, parent.second_meeting_id)
++
++      last = max_job_id()
++      assert {:ok, leg} = Cancel.execute(second, caller: :organizer)
++
++      # The same cascade, entered from the other leg: whichever surface
++      # asks, the pair goes as one.
++      assert Repo.reload!(first).status == :cancelled
++      assert Repo.reload!(first).cancelled_at
++      assert Repo.reload!(second).status == :cancelled
++      assert Repo.reload!(second).cancelled_at
++
++      parent = Repo.reload!(parent)
++      assert parent.status == :cancelled
++      assert parent.cancelled_at
++
++      assert length(jobs_after(last, "delete")) == 2
++
++      assert leg.id == second.id
++      assert Repo.reload!(leg).status == :cancelled
++    end
++  end
++
++  describe "external calendar deletion of one leg" do
++    test "cascades the pair", _ctx do
++      input = valid_input()
++      assert {:ok, _envelope} = Couples.create(input)
++      parent = Repo.get_by(Couples.Parent, intent_key: input.idempotency_key)
++
++      first = Repo.get(MeetingSchema, parent.first_meeting_id)
++      second = Repo.get(MeetingSchema, parent.second_meeting_id)
++
++      assert {:ok, _leg} = Cancel.execute_external(first)
++
++      # The provider taking one leg's event away ends the whole
++      # appointment: the sibling leg must not survive as a phantom.
++      assert Repo.reload!(first).status == :cancelled
++      assert Repo.reload!(second).status == :cancelled
++
++      parent = Repo.reload!(parent)
++      assert parent.status == :cancelled
++      assert parent.cancelled_at
++    end
++  end
++
++  describe "meetings outside a couples pair are untouched" do
++    test "a solo meeting still cancels alone", %{carlos: carlos} do
++      start = default_start()
++
++      solo =
++        insert(:meeting,
++          organizer_user_id: carlos.id,
++          start_time: start,
++          end_time: DateTime.add(start, 3600, :second),
++          status: :confirmed
++        )
++
++      last = max_job_id()
++      assert {:ok, cancelled} = Cancel.execute(solo)
++      assert cancelled.id == solo.id
++      assert Repo.reload!(solo).status == :cancelled
++
++      # The ordinary path: exactly one deletion for the one meeting, and
++      # no couples bookkeeping anywhere.
++      assert length(jobs_after(last, "delete")) == 1
++      assert Repo.aggregate(Couples.Parent, :count, :id) == 0
++    end
++
++    test "policy refusals still refuse a couples leg and leave the pair intact", _ctx do
++      input = valid_input()
++      assert {:ok, _envelope} = Couples.create(input)
++      parent = Repo.get_by(Couples.Parent, intent_key: input.idempotency_key)
++
++      first = Repo.get(MeetingSchema, parent.first_meeting_id)
++      second = Repo.get(MeetingSchema, parent.second_meeting_id)
++
++      # Drag the leg's start into the past while its end stays ahead: the
++      # leg is "current", and the policy must refuse before any pair
++      # routing happens.
++      started_at = DateTime.utc_now() |> DateTime.add(-3600, :second) |> DateTime.truncate(:second)
++
++      started =
++        first
++        |> Changeset.cast(%{start_time: started_at}, [:start_time, :end_time])
++        |> Repo.update!()
++
++      last = max_job_id()
++      assert {:error, {:not_cancellable, :started}} = Cancel.execute(started)
++
++      # Refused exactly where a solo meeting would be: the pair is intact,
++      # the envelope still reserved, and nothing is owed at the provider.
++      parent = Repo.reload!(parent)
++      assert parent.status == :reserved
++      refute parent.cancelled_at
++
++      assert Repo.reload!(first).status == :confirmed
++      assert Repo.reload!(second).status == :confirmed
++      assert jobs_after(last, "delete") == []
++    end
++  end
++
++  describe "idempotency with the paired primitive" do
++    test "an already-cancelled leg does not re-run the pair", _ctx do
++      input = valid_input()
++      assert {:ok, _envelope} = Couples.create(input)
++      parent = Repo.get_by(Couples.Parent, intent_key: input.idempotency_key)
++
++      assert {:ok, _envelope} = Couples.cancel(parent.id)
++      cancelled_at = Repo.reload!(parent).cancelled_at
++
++      # The caller re-reads the leg the way every production surface does:
++      # it now carries :cancelled, so execute/2 refuses before any pair
++      # routing and re-runs nothing.
++      first = Repo.get(MeetingSchema, parent.first_meeting_id)
++
++      last = max_job_id()
++      assert {:error, :already_cancelled} = Cancel.execute(first)
++
++      assert jobs_after(last, "delete") == []
++
++      parent = Repo.reload!(parent)
++      assert parent.status == :cancelled
++      assert parent.cancelled_at == cancelled_at
++    end
++  end
++
++  # ---------------------------------------------------------------------------
++  # Helpers
++  # ---------------------------------------------------------------------------
++
++  defp build_offers(carlos_id, jasmine_id, type_carlos_id, type_jasmine_id) do
++    hosts = [
++      %{
++        key: "host_a",
++        organizer_user_id: carlos_id,
++        meeting_type_id: type_carlos_id,
++        duration_minutes: 60,
++        stretch_duration_minutes: 90
++      },
++      %{
++        key: "host_b",
++        organizer_user_id: jasmine_id,
++        meeting_type_id: type_jasmine_id,
++        duration_minutes: 60,
++        stretch_duration_minutes: 75
++      }
++    ]
++
++    for {key, cents} <- [{"couples_260", 260}, {"couples_390", 390}, {"couples_520", 520}],
++        into: %{} do
++      {key, %{hosts: hosts, price_total_cents: cents, travel_fee_included: true}}
++    end
++  end
++
++  defp default_start do
++    DateTime.new!(Date.add(Date.utc_today(), 5), ~T[18:00:00], "Etc/UTC")
++  end
++
++  defp valid_input(overrides \\ []) do
++    %{
++      idempotency_key: "b1-fixture-key-" <> Base.encode16(:crypto.strong_rand_bytes(6)),
++      offer_key: "couples_260",
++      starts_at: default_start(),
++      user_timezone: @tz,
++      guest_count: 1,
++      stretch_recipient: nil,
++      attendee: %{"name" => "Test Couple", "email" => "attendee@example.com"},
++      guests: []
++    }
++    |> Map.merge(Map.new(overrides))
++  end
++
++  defp max_job_id, do: Repo.aggregate(Oban.Job, :max, :id) || 0
++
++  defp jobs_after(id, action) do
++    Repo.all(
++      from j in Oban.Job,
++        where: j.id > ^id and j.queue == "calendar_events",
++        where: fragment("?->>'action' = ?", j.args, ^action)
++    )
++  end
++end
