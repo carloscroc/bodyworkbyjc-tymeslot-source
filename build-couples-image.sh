@@ -136,6 +136,14 @@ LAST5="$(tail -c 5 "$BUILD_DIR/src/config/runtime.exs" | od -An -tx1 | tr -d ' \
 LINES="$(awk 'END{print NR}' "$BUILD_DIR/src/config/runtime.exs")"
 [ "$LINES" = "974" ] || fail "runtime.exs has $LINES lines, expected 974"
 
+echo "==> verifying email sources are LF-only"
+# CRLF in the email sources would put \r\n inside the Elixir heredoc literals
+# (e.g. Frame.wrap's MJML scaffold), which the pinned mrml 6.0.1 tokenizer
+# rejects — root cause of the 2026-12-07 t_c690450f email outage.
+if grep -rlI $'\r' "$BUILD_DIR/src/lib/tymeslot/emails" >/dev/null 2>&1; then
+  fail "CRLF found in email sources — MJML heredocs would crash mrml (root cause of the 2026-12-07 t_c690450f email outage)"
+fi
+
 echo "==> docker build ($IMAGE)"
 # NO --target flag is intentional: the Dockerfile.docker default final stage
 # is the embedded-Postgres release image, which the production data volume

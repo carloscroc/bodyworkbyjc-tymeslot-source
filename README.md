@@ -51,15 +51,27 @@ the build trees content-identically modulo line endings (the five reconciled
 `references/` files remain byte-exact); the pinned image digest is
 therefore not byte-reproducible.
 
-### Corrected image (r2-sg1)
+### Corrected image (r3-sg1)
 
-This repository also corresponds to the corrected image
+**Correction (2026-12-07):** the image previously documented here,
 `tymeslot:t50c-ext-b1-1.48.0-r2-sg1` (Docker image id
-`sha256:a1ea395c73eaad1c760a600a5b9dc5ede06f60d82840d96c5d2d5a089aa2ebf5`).
-That image is exactly this published bundle tree plus `stretch-guard.patch`.
-To build it: apply `stretch-guard.patch` to the bundle source tree, then run
+`sha256:a1ea395c73eaad1c760a600a5b9dc5ede06f60d82840d96c5d2d5a089aa2ebf5`),
+was produced from a **CRLF-contaminated working tree**, not from the
+LF-forced recipe below. Its compiled email heredoc literals therefore carry
+`\r\n`, which the pinned MJML engine (mrml 6.0.1) rejects on **every
+transactional email** with `MJML compilation failed: "unexpected token in
+root template at position 19:25"`.
+
+The corrected production image is
+`tymeslot:t50c-ext-b1-1.48.0-r3-sg1` (Docker image id
+`sha256:bf80f4f9d732ebfaaee6001943fe823d5da94fa7137b887125c09892bcfcbbac`),
+built 2026-12-07 from this published bundle with the canonical LF-forced
+recipe — no source changes vs r2-sg1 (EOL normalization only) — and its
+Frame/Stage email beams were verified LF-clean. It is exactly this published
+bundle tree plus `stretch-guard.patch`, normalized to LF. To build it: apply
+`stretch-guard.patch` to the bundle source tree, then run
 `bash build-couples-image.sh` with the
-`COUPLES_IMAGE_TAG=tymeslot:t50c-ext-b1-1.48.0-r2-sg1` override.
+`COUPLES_IMAGE_TAG=tymeslot:t50c-ext-b1-1.48.0-r3-sg1` override.
 
 ## Test suite addendum
 

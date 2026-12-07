@@ -119,7 +119,11 @@ Follow `build-couples-image.sh`, which encodes exactly these steps:
    only in the assembled tree, not in the delivered delta file — the
    script's `printf '\r\n'` provides it); verify the `end` + CRLF tail and
    the 974-line total.
-6. **build** — `docker build` with the default final stage (no `--target`).
+6. **LF guard** — verify email sources are LF-only before docker build:
+   no file under `lib/tymeslot/emails` may contain a carriage return (added
+   2026-12-07 after the CRLF contamination documented in the addendum
+   below).
+7. **build** — `docker build` with the default final stage (no `--target`).
 
 ## Provenance
 
@@ -132,3 +136,51 @@ Follow `build-couples-image.sh`, which encodes exactly these steps:
   (with `mix.exs` restoring pristine upstream). Skipping the reference copies
   cannot produce the S1-verified tree, and every sha256 in this document pins
   the exact bytes the image must be built from.
+
+## Addendum — CRLF image contamination (2026-12-07)
+
+### Root cause
+
+Production images r1/r2-sg1/r3-cc1 were built from a **CRLF-contaminated
+source tree** (a working tree with CRLF line endings, not the LF-forced
+clone this script prescribes). Every Elixir heredoc literal in the compiled
+beams therefore carries `\r\n` — including the MJML scaffold produced by
+`Frame.wrap` in `lib/tymeslot/emails/shared/frame.ex`. The pinned MJML
+engine (mrml 6.0.1) rejects the CRLF head of the document: the
+`\r\n    ` whitespace token between `<mj-head>` and `<mj-title>` spans
+exactly bytes 19..25, so **every transactional email** crashes with
+`MJML compilation failed: "unexpected token in root template at position
+19:25"`.
+
+### Affected images (byte-verified via the Frame beam `<mjml>` literal)
+
+| Image | sha256 | EOL state |
+|---|---|---|
+| `tymeslot:t50c-ext-b1-1.48.0-r1` | `90393db425a3b1e3de7e28ce042e6195862c8f3d9a5b6e0ca0e2ea4a8654dd76` | CRLF-contaminated (emails broken since r1) |
+| `tymeslot:t50c-ext-b1-1.48.0-r2-sg1` | `a1ea395c73eaad1c760a600a5b9dc5ede06f60d82840d96c5d2d5a089aa2ebf5` | CRLF-contaminated (was live at the time of diagnosis) |
+| `tymeslot:t50c-ext-b1-1.48.0-r3-cc1` | `b1a08414839421a15748933bb1b53b6e13371eda9c8cd92e6f7948685cf51a65` | CRLF-contaminated (built 2026-12-07T05:22Z for the cancel-cascade lane; would NOT have fixed emails) |
+| `tymeslot:t50c-ext-b1-1.48.0-r3-sg1` | `bf80f4f9d732ebfaaee6001943fe823d5da94fa7137b887125c09892bcfcbbac` | **LF-clean** (Frame beam literal 39 LF / 0 CRLF; Stage beam 42 LF / 0 CRLF) |
+
+`r3-sg1` was built 2026-12-07 with the canonical recipe
+(`bash build-couples-image.sh` with
+`COUPLES_IMAGE_TAG=tymeslot:t50c-ext-b1-1.48.0-r3-sg1`) from a fresh
+LF-forced clone; full probe validation on the assembled tree passed 9/9
+email renders. It is the corrected production image (no source changes vs
+r2-sg1 — EOL normalization only).
+
+### Exact reproduction
+
+Converting this bundle's `lib/tymeslot/emails/shared/frame.ex` (or any
+email heredoc source) to CRLF and rebuilding reproduces the failure: the
+compiled MJML scaffold fails with the same `unexpected token in root
+template at position 19:25` error. The LF control (unmodified file) compiles
+and renders cleanly — proving the EOL bytes alone are the cause.
+
+### Build guard
+
+`build-couples-image.sh` now verifies, after the runtime-delta step and
+before `docker build`, that no file under
+`$BUILD_DIR/src/lib/tymeslot/emails` contains a carriage return, failing
+with `CRLF found in email sources — MJML heredocs would crash mrml (root
+cause of the 2026-12-07 t_c690450f email outage)`. This is step 6 of
+"Reproducing the tree" above.
