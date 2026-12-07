@@ -216,9 +216,10 @@ unchanged policy validation), `lib/tymeslot/bookings/couples.ex`
 ### EOL semantics
 
 `cascade-b2.patch` is all-LF against the canonical LF tree. The script
-applies it with `git -c core.autocrlf=false` and then normalizes the three
-touched files to LF — necessary because this host runs `core.autocrlf=true`
-globally and `git apply` would otherwise smudge LF→CRLF on write. In the
+applies it with plain `git apply` — the host's global core.autocrlf=true
+strips CR when matching the CRLF-context patches and smudges written lines
+to CRLF — and then normalizes the three touched files to LF, enforcing the
+LF-canonical corrected-image line. In the
 b2 source tree `cancel.ex` was kept CRLF (lineage convention); the
 canonical bundle line keeps it LF — content-equal modulo EOL.
 

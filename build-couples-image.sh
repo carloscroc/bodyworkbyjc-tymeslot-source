@@ -148,17 +148,18 @@ if [ "${COUPLES_APPLY_STRETCH_GUARD:-0}" = "1" ]; then
   echo "==> applying stretch-guard.patch (COUPLES_APPLY_STRETCH_GUARD=1)"
   check_hash "$SCRIPT_DIR_NATIVE/stretch-guard.patch" \
     9905a258e403af4ce5a4f308e5ad2f42e1c017a5537176f2c5dd18e039d0e76c
-  git -C "$BUILD_DIR/src" -c core.autocrlf=false apply --whitespace=nowarn \
+  git -C "$BUILD_DIR/src" apply --whitespace=nowarn \
     "$SCRIPT_DIR_NATIVE/stretch-guard.patch"
 fi
 if [ "${COUPLES_APPLY_CASCADE:-0}" = "1" ]; then
   echo "==> applying cascade-b2.patch (COUPLES_APPLY_CASCADE=1)"
   check_hash "$SCRIPT_DIR_NATIVE/cascade-b2.patch" \
     3d640acf902da1b6c08f968cddae7f2eac41d848558882da6fe46ed1f902c1c6
-  # This host runs core.autocrlf=true globally and `git apply` smudges LF→CRLF
-  # on write; the corrected-image line is LF-canonical, so normalize the three
-  # touched files to LF right after the apply and assert they are CR-free.
-  git -C "$BUILD_DIR/src" -c core.autocrlf=false apply --whitespace=nowarn \
+  # Applied with plain `git apply` — the host's global core.autocrlf=true
+  # strips CR when matching the CRLF-context patches and smudges written lines
+  # to CRLF; the LF normalization below then enforces the LF-canonical
+  # corrected-image line.
+  git -C "$BUILD_DIR/src" apply --whitespace=nowarn \
     "$SCRIPT_DIR_NATIVE/cascade-b2.patch"
   sed -i 's/\r$//' \
     "$BUILD_DIR/src/lib/tymeslot/bookings/cancel.ex" \
