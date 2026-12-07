@@ -241,7 +241,11 @@ canonical bundle line keeps it LF — content-equal modulo EOL.
   `parent_for_meeting`.
 - Full `ebin` diff vs r3-sg1 must be EXACTLY those two beams.
 
-Docker image id: (recorded post-build)
+Docker image id: `sha256:42dbedcbac2c5ce47fb3313267e09cb59f23c33ad8afafde14630dc897d3f57e`
+(tag `tymeslot:t50c-ext-b1-1.48.0-r4-sg1`, built 2026-12-07 via the flag-gated recipe at
+this commit by deploy-engineer; Frame/Stage beams LF-clean, Cancel/Couples beams byte-identical
+to the live-verified r3-cc1 beams, ebin diff vs r3-sg1 confined to those two beams plus the three
+known compile-nondeterministic TymeslotWeb modules).
 
 ### Fresh-clone byte fidelity
 
